@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp
- * Version:  2026.11.27.1
+ * Version:  2026.12.02.1
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -32,20 +32,92 @@
  */
 
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { Readable, Transform } = require('stream');
+const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 
+// Keep idle socket buffers bounded; the default agent keeps up to 256 free
+// sockets alive, which shows up as RSS on long-running small hosts.
+http.globalAgent.maxSockets = 32;
+http.globalAgent.maxFreeSockets = 4;
+http.globalAgent.keepAliveMsecs = 1000;
+
 const TEMPLATE = 'warp';
-const VERSION = '2026.11.27.8';
+const VERSION = '2026.12.02.1';
 const DEFAULT_NODE_ID = 'warp-1';
 const DEFAULT_ALLOW_FALLBACK = false;
-const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
+const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
+
+// ---- config file ---------------------------------------------------------
+// Many panels give you SFTP but no way to set environment variables. Read a
+// plain `KEY=value` file so a token or a port can be configured by editing one
+// file, no panel support required.
+//
+// Lookup order (first existing wins, values from it are applied):
+//   ./.zen.env, ./.zen/config.env, $LOG_DIR/config.env
+// Real environment variables always win over the file, so a panel that does
+// support env vars keeps working and can still override.
+function parseEnvFile(text) {
+  const out = {};
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    // Strip an inline comment only when it is preceded by whitespace.
+    val = val.replace(/\s+#.*$/, '');
+    out[key] = val;
+  }
+  return out;
+}
+
+function loadEnvFile() {
+  const bootLogDir = path.resolve(process.env.LOG_DIR || '.zen');
+  const candidates = [
+    // next to index.js -- works no matter where the process is started from
+    path.join(process.cwd(), '.zen.env'),
+    path.join(bootLogDir, 'config.env'),
+    // the default state dir, for a host that keeps LOG_DIR untouched
+    path.resolve('.zen', 'config.env'),
+  ];
+  // De-duplicate while preserving order, so a repeated candidate cannot hide a
+  // later one.
+  const seen = new Set();
+  const unique = candidates.filter((f) => {
+    const k = path.resolve(f);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  for (const file of unique) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = parseEnvFile(fs.readFileSync(file, 'utf8'));
+      let applied = 0;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (process.env[k] != null && process.env[k] !== '') continue;
+        process.env[k] = v;
+        applied++;
+      }
+      return { file, applied, keys: Object.keys(parsed) };
+    } catch {}
+  }
+  return null;
+}
+
+const ENV_FILE = loadEnvFile();
 
 const env = process.env;
 // PORT 是通用约定；Pterodactyl/KataBump 一类面板用 SERVER_PORT。
@@ -70,6 +142,22 @@ const EGRESS_MODE = String(env.EGRESS_MODE || 'auto').toLowerCase() === 'direct'
 let ALLOW_DIRECT_FALLBACK = env.ALLOW_DIRECT_FALLBACK == null ? DEFAULT_ALLOW_FALLBACK : env.ALLOW_DIRECT_FALLBACK !== '0';
 let MAX_RUN_SEC = Number(env.MAX_RUN_SEC || 0);
 let PROBE_INTERVAL_SEC = Math.max(30, Number(env.PROBE_INTERVAL_SEC || 300));
+const ROTATE_429_GRACE_SEC = Math.max(0, Number(env.ROTATE_429_GRACE_SEC == null ? 90 : env.ROTATE_429_GRACE_SEC));
+const BOOT_PROBE_TRIES = Math.max(0, Number(env.BOOT_PROBE_TRIES == null ? 8 : env.BOOT_PROBE_TRIES));
+const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC || 60));
+// Boot probing: a 429 means the free quota for this egress IP is gone, so it
+// is worth rotating. Anything else (timeout / 5xx / socket error) is usually a
+// cold gateway or a transient blip -- retry the same egress instead of burning
+// a fresh WARP account on every attempt.
+const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
+const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
+const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
+// How many times a 429 may be answered with a fresh gateway session before the
+// egress is rotated. 429 is a per-session free-quota answer, so rotating first
+// burned a 30-60s pool walk for a condition that a new session clears.
+const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
+const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
+const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
 let ROTATE_429_THRESHOLD = Math.max(0, Number(env.ROTATE_429_THRESHOLD == null ? 1 : env.ROTATE_429_THRESHOLD));
 let ROTATE_EGRESS_FAILS = Math.max(1, Number(env.ROTATE_EGRESS_FAILS || 3));
@@ -100,7 +188,44 @@ function resolvePublicUrl() {
   if (env.ZEABUR_WEB_URL) return clean(env.ZEABUR_WEB_URL);
   return '';
 }
-const PUBLIC_URL = resolvePublicUrl();
+let PUBLIC_URL = resolvePublicUrl();
+
+// Host learning: a request that reaches us already carries the host the client
+// used, so the public address does not need to be configured by hand. Only an
+// explicit PUBLIC_URL wins over what we observe. Ignored for loopback and bare
+// IPs, which describe the panel's internal plumbing rather than the node.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1', '[::1]']);
+let learnedHost = '';
+
+function hostFromRequest(req) {
+  const raw = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim();
+  if (!raw) return '';
+  const host = raw.replace(/:\d+$/, '').toLowerCase();
+  if (!host || LOOPBACK_HOSTS.has(host)) return '';
+  if (/^[0-9.]+$/.test(host) || host.includes(':')) return ''; // bare IPv4/IPv6
+  return host;
+}
+
+// Templates override this to republish links once the host is known.
+let onPublicUrlLearned = null;
+
+// Adopt the observed host unless the operator pinned PUBLIC_URL.
+function learnHost(req) {
+  if (env.PUBLIC_URL || !req) return;
+  if (PUBLIC_URL) return;
+  const host = hostFromRequest(req);
+  if (!host || host === learnedHost) return;
+  learnedHost = host;
+  // Behind a TLS terminator the client spoke https even though we listen plain.
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  PUBLIC_URL = `${proto === 'https' || req.socket && req.socket.encrypted ? 'https' : 'http'}://${host}`;
+  log(`public url learned from request: ${PUBLIC_URL}`);
+  state.learnedPublicUrl = PUBLIC_URL;
+  if (typeof onPublicUrlLearned === 'function') {
+    try { onPublicUrlLearned(PUBLIC_URL); } catch (e) { log('public url hook failed:', e.message); }
+  }
+}
+
 
 const LOG_FILE = path.join(LOG_DIR, 'node.log');
 const ring = [];
@@ -109,7 +234,9 @@ let logOps = 0;
 
 function redact(line) {
   let s = String(line);
-  if (NODE_TOKEN) s = s.split(NODE_TOKEN).join('***');
+  // Only redact tokens long enough not to shred every word in the log
+  // (a 1-2 char token would otherwise rewrite most of the message).
+  if (NODE_TOKEN && NODE_TOKEN.length >= 8) s = s.split(NODE_TOKEN).join('***');
   s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+\/=-]+/gi, '$1***');
   s = s.replace(/(private_key|PrivateKey|privatekey)(["'\s:=]+)[^\s"',]+/g, '$1$2***');
   return s;
@@ -155,7 +282,7 @@ function sweepLogs() {
     }
     if (st.size <= maxBytes) continue;
     try {
-      const keep = Math.min(st.size, 256 * 1024);
+      const keep = Math.min(st.size, 128 * 1024);
       const fd = fs.openSync(p, 'r');
       const buf = Buffer.alloc(keep);
       try { fs.readSync(fd, buf, 0, keep, st.size - keep); } finally { fs.closeSync(fd); }
@@ -181,7 +308,7 @@ function log(...args) {
   const safe = redact(line);
   console.log(safe);
   ring.push(safe);
-  if (ring.length > 500) ring.shift();
+  if (ring.length > 200) ring.shift();
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
     fs.appendFileSync(LOG_FILE, safe + '\n');
@@ -199,14 +326,52 @@ function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-async function fetchBuffer(url, timeoutMs = 180000) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'user-agent': `zen-node/${VERSION}` },
+// Use the core http/https modules instead of the global fetch (undici).
+// undici costs ~5MB RSS and is only needed for a handful of asset downloads.
+function openDownload(url, timeoutMs, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const mod = u.protocol === 'https:' ? require('https') : http;
+    const req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: { 'user-agent': `zen-node/${VERSION}`, 'accept-encoding': 'identity' },
+      timeout: timeoutMs,
+    }, (res) => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location && redirects > 0) {
+        res.resume();
+        let next;
+        try { next = new URL(res.headers.location, url).toString(); } catch { reject(new Error(`bad redirect from ${url}`)); return; }
+        resolve(openDownload(next, timeoutMs, redirects - 1));
+        return;
+      }
+      if (code < 200 || code >= 300) {
+        res.resume();
+        reject(new Error(`GET ${url} -> ${code}`));
+        return;
+      }
+      resolve(res);
+    });
+    req.on('timeout', () => req.destroy(new Error(`GET ${url} timeout`)));
+    req.on('error', reject);
+    req.end();
   });
-  if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+}
+
+async function fetchBuffer(url, timeoutMs = 180000) {
+  const res = await openDownload(url, timeoutMs);
+  const chunks = [];
+  try {
+    for await (const chunk of res) chunks.push(chunk);
+  } catch (e) {
+    res.destroy();
+    throw e;
+  }
+  return Buffer.concat(chunks);
 }
 
 async function fetchText(url, timeoutMs = 30000) {
@@ -243,12 +408,7 @@ function sha256File(file) {
 }
 
 async function downloadToFile(url, dest, want, executable) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(600000),
-    headers: { 'user-agent': `zen-node/${VERSION}` },
-  });
-  if (!res.ok || !res.body) throw new Error(`GET ${url} -> ${res.status}`);
+  const res = await openDownload(url, 600000);
   const tmp = `${dest}.part-${process.pid}-${Date.now()}`;
   const hash = crypto.createHash('sha256');
   const hasher = new Transform({
@@ -259,7 +419,7 @@ async function downloadToFile(url, dest, want, executable) {
   });
   try {
     await pipeline(
-      Readable.fromWeb(res.body),
+      res,
       hasher,
       fs.createWriteStream(tmp, { mode: executable ? 0o755 : 0o644 }),
     );
@@ -453,7 +613,99 @@ function httpGetJson(port, pathname, timeoutMs = 5000) {
   });
 }
 
+function httpPostJson(port, pathname, body, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    const data = Buffer.from(body);
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: pathname,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': data.length,
+        authorization: 'Bearer public',
+        'user-agent': `zen-node/${VERSION}`,
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: text }));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+async function probeChat() {
+  const body = JSON.stringify({
+    model: PROBE_MODEL,
+    messages: [{ role: 'user', content: '只回复 ok' }],
+    max_tokens: 8,
+    stream: true,
+  });
+  return httpPostJson(ZEN_PORT, '/v1/chat/completions', body, BOOT_PROBE_TIMEOUT_SEC * 1000);
+}
+
+// An HTTP proxy needs CONNECT for https targets; sending an absolute
+// https:// URL in a plain GET only ever works for http.
+function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${host}:${port}`,
+      headers: { Host: `${host}:${port}` },
+      timeout: timeoutMs,
+    });
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`CONNECT ${res.statusCode}`));
+        return;
+      }
+      resolve(socket);
+    });
+    req.on('timeout', () => req.destroy(new Error('connect timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
+  return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
+    .then((socket) => new Promise((resolve, reject) => {
+      const u = new URL(targetUrl);
+      const req = https.request({
+        host: u.hostname,
+        port: 443,
+        method: 'GET',
+        path: u.pathname + (u.search || ''),
+        headers: { Host: u.host, 'User-Agent': `zen-node/${VERSION}` },
+        timeout: timeoutMs,
+        // The tunnel is already established; reuse it instead of dialing out.
+        createConnection: () => socket,
+        agent: false,
+      }, (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      });
+      req.on('timeout', () => req.destroy(new Error('timeout')));
+      req.on('error', reject);
+      req.end();
+    }));
+}
+
 function proxyHttpGet(proxyPort, targetUrl, timeoutMs = 10000) {
+  if (String(targetUrl).startsWith('https://')) {
+    return proxyHttpsGet(proxyPort, targetUrl, timeoutMs);
+  }
   return new Promise((resolve, reject) => {
     const u = new URL(targetUrl);
     const req = http.request({
@@ -556,12 +808,43 @@ async function stopEgress() {
   if (!state.singbox) state.egress.state = 'stopped';
 }
 
+// Plain http is blocked by an increasing number of paths (CF, campus proxies,
+// some VPN exits answer 502). Keep http first for speed, but the https variants
+// are what actually decides on a restricted host.
 const EGRESS_CHECK_URLS = [
   'http://api.ipify.org',
+  'https://api.ipify.org',
   'http://icanhazip.com',
+  'https://icanhazip.com',
   'http://checkip.amazonaws.com',
+  'https://checkip.amazonaws.com',
+  'https://ipinfo.io/ip',
   'http://ipinfo.io/ip',
 ];
+
+// AAAA-only hosts: a 200 with an IPv6 body proves the tunnel really carries
+// IPv6 instead of the shared IPv4 NAT pool.
+const EGRESS_IPV6_URLS = [
+  'http://ipv6.icanhazip.com/',
+  'http://api6.ipify.org/',
+];
+
+let lastIpv6Probe = 0;
+
+async function probeIpv6() {
+  for (const url of EGRESS_IPV6_URLS) {
+    try {
+      const r = await proxyHttpGet(EGRESS_PORT, url, 6000);
+      const ip = String(r.body || '').trim().split(/\s+/)[0];
+      if (r.status === 200 && ip.includes(':') && /^[0-9a-f:]+$/i.test(ip)) {
+        state.egress.ip6 = ip;
+        return ip;
+      }
+    } catch {}
+  }
+  state.egress.ip6 = '';
+  return '';
+}
 
 async function verifyEgress(timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
@@ -576,6 +859,10 @@ async function verifyEgress(timeoutMs = 30000) {
           state.egress.state = 'running';
           state.egress.lastCheck = new Date().toISOString();
           state.lastEgressCheck = Date.now();
+          if (Date.now() - lastIpv6Probe > 600000) {
+            lastIpv6Probe = Date.now();
+            probeIpv6().catch(() => {});
+          }
           return true;
         }
         last = `${url} status=${r.status} body=${String(r.body || '').slice(0, 40)}`;
@@ -589,6 +876,41 @@ async function verifyEgress(timeoutMs = 30000) {
   state.egress.state = 'error';
   state.egress.lastCheck = new Date().toISOString();
   return false;
+}
+
+// Drop the stored gateway session so the next request registers a new one.
+// opencode.ai's free quota is attached to the session, not the exit IP, which is
+// why a 429 survived a full node rotation.
+async function resetGatewaySession() {
+  const p = path.join(LOG_DIR, 'shim_sessions.json');
+  let count = 0;
+  try {
+    const raw = await fsp.readFile(p, 'utf8');
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object') {
+      const ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
+      count = ids.length;
+      if (ids.length) {
+        // Keep a record: a reused poisoned session must be diagnosable later.
+        try {
+          await fsp.appendFile(
+            path.join(LOG_DIR, 'poison_archive.txt'),
+            `# window ended ${new Date().toISOString()} (${ids.length} ids) [reset]\n${ids.join('\n')}\n`,
+          );
+        } catch {}
+      }
+    }
+  } catch {}
+  await fsp.writeFile(p, '{}');
+  // The gateway keeps the session in memory, so restart it to force a re-register.
+  if (state.gateway && !state.gateway.exited) {
+    try { await state.gateway.stop(); } catch {}
+    state.gateway = null;
+    await sleep(500);
+    startGateway(EGRESS_MODE === 'auto');
+  }
+  log(`gateway session reset (${count} dropped)`);
+  return count;
 }
 
 function startGateway(useProxy) {
@@ -660,8 +982,12 @@ async function startAll() {
       } catch (e) {
         state.lastError = e.message;
         log('egress failed:', e.message);
-        if (!ALLOW_DIRECT_FALLBACK) throw e;
-        log('falling back to direct egress');
+        if (!ALLOW_DIRECT_FALLBACK) {
+          log('egress failed and direct fallback is disabled; not exposing the host IP');
+          throw e;
+        }
+        log('falling back to direct egress (host IP; set ALLOW_DIRECT_FALLBACK=0 to forbid)');
+        state.egressFallbackToDirect = true;
         await stopEgress();
       }
     }
@@ -674,6 +1000,70 @@ async function startAll() {
     state.up429 = Number((health.stats && health.stats.up429) || 0);
     state.up429Base = state.up429;
     state.lastRotateAt = Date.now();
+    if (useProxy && BOOT_PROBE_TRIES > 0) {
+      let bootOk = false;
+      let bootFails = 0;
+      let bootRotations = 0;
+      let sessionResets = 0;
+      for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
+        let r = null;
+        try {
+          r = await probeChat();
+        } catch (e) {
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} error: ${e.message}`);
+        }
+        const code = r ? r.status : 0;
+        if (code === 200) {
+          bootOk = true;
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200`);
+          break;
+        }
+        bootFails++;
+        log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${code} ${r ? r.body.slice(0, 160) : ''}`);
+        if (attempt >= BOOT_PROBE_TRIES) break;
+        // A 429 is a per-session free-quota answer, so the first reaction must
+        // be a fresh session on the same exit -- not a 30-60s node rotation
+        // that lands on an equally exhausted node. Only rotate once the session
+        // retries are spent.
+        if (code === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
+          sessionResets++;
+          log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
+          try {
+            await resetGatewaySession();
+          } catch (e) {
+            log('session reset failed:', (e && e.message) || String(e));
+          }
+          continue;
+        }
+        const canRotate = code === 429
+          && bootFails >= BOOT_PROBE_ROTATE_MIN
+          && bootRotations < BOOT_PROBE_MAX_ROTATE;
+        if (!canRotate) {
+          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+          continue;
+        }
+        bootRotations++;
+        bootFails = 0;
+        log(`boot probe rotating egress (${bootRotations}/${BOOT_PROBE_MAX_ROTATE})`);
+        try {
+          await rotateEgress('429');
+        } catch (e) {
+          log('boot rotate failed:', e.message);
+          await sleep(2000);
+          continue;
+        }
+        if (state.gateway) await state.gateway.stop();
+        startGateway(true);
+        const h2 = await waitGatewayHealth(120000);
+        if (!h2) throw new Error('gateway health timeout after boot rotate');
+        state.gatewayHealth = h2;
+        state.up429 = Number((h2.stats && h2.stats.up429) || 0);
+        state.up429Base = state.up429;
+        state.egressIp = h2.egress_ip || state.egress.ip || '';
+        state.lastRotateAt = Date.now();
+      }
+      if (!bootOk) throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+    }
     state.phase = 'running';
     log(`running template=${TEMPLATE} node=${NODE_ID} egress=${useProxy ? state.egress.ip : 'direct'} run=${state.runId}`);
   } catch (e) {
@@ -746,6 +1136,31 @@ let watchdogTimer = null;
 let gwFails = 0;
 let egressFails = 0;
 
+// Heartbeat: one line every HEARTBEAT_SEC so a silent log means a dead node
+// rather than a healthy idle one. Cheap: no network, no child spawn.
+let heartbeatTimer = null;
+let lastHeartbeatAt = 0;
+function heartbeatLine() {
+  const now = Date.now();
+  lastHeartbeatAt = now;
+  const up = Math.round((now - state.startedAt) / 1000);
+  const since = state.lastRotateAt ? Math.round((now - state.lastRotateAt) / 1000) : -1;
+  log(`heartbeat phase=${state.phase} up=${up}s egress=${state.egress.ip || state.egressIp || 'none'}`
+    + ` ip6=${state.egress.ip6 || 'none'} up429=${state.up429} lastRotate=${since < 0 ? 'never' : since + 's ago'}`);
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer || HEARTBEAT_SEC <= 0) return;
+  // One line immediately so the log proves liveness from the very first second
+  // instead of staying silent for the whole first interval.
+  heartbeatLine();
+  heartbeatTimer = setInterval(() => {
+    if (Date.now() - lastHeartbeatAt < HEARTBEAT_SEC * 1000) return;
+    heartbeatLine();
+  }, Math.min(60000, HEARTBEAT_SEC * 1000));
+  if (heartbeatTimer.unref) heartbeatTimer.unref();
+}
+
 function startWatchdog() {
   if (watchdogTimer) return;
   watchdogTimer = setInterval(async () => {
@@ -773,8 +1188,14 @@ function startWatchdog() {
       const up429 = Number((h.json.stats && h.json.stats.up429) || 0);
       state.up429 = up429;
       if (ROTATE_429_THRESHOLD > 0 && up429 - state.up429Base >= ROTATE_429_THRESHOLD) {
-        log(`watchdog: up429 ${state.up429Base} -> ${up429} (threshold ${ROTATE_429_THRESHOLD}), rotating`);
-        await rotate('429');
+        const age = Date.now() - (state.startedAtGateway || 0);
+        if (ROTATE_429_GRACE_SEC > 0 && age < ROTATE_429_GRACE_SEC * 1000) {
+          state.up429Base = up429;
+          log(`watchdog: ignoring 429 during ${ROTATE_429_GRACE_SEC}s startup grace (${up429})`);
+        } else {
+          log(`watchdog: up429 ${state.up429Base} -> ${up429} (threshold ${ROTATE_429_THRESHOLD}), rotating`);
+          await rotate('429');
+        }
       }
     }
 
@@ -855,6 +1276,56 @@ function manifest() {
   };
 }
 
+function readRssBytes(pid) {
+  try {
+    const statm = fs.readFileSync(`/proc/${pid}/statm`, 'utf8').trim().split(/\s+/);
+    return Number(statm[1]) * 4096;
+  } catch {
+    return 0;
+  }
+}
+
+function procSelfInfo() {
+  const out = {};
+  try {
+    const s = fs.readFileSync('/proc/self/status', 'utf8');
+    for (const line of s.split('\n')) {
+      const m = line.match(/^(VmRSS|VmHWM|VmSize|RssAnon|RssFile|RssShmem|Threads):\s+(\d+)(?:\s+kB)?/);
+      if (m) out[m[1]] = Number(m[2]) * (m[1] === 'Threads' ? 1 : 1024);
+    }
+  } catch {}
+  try {
+    const s = fs.readFileSync('/proc/self/smaps_rollup', 'utf8');
+    for (const line of s.split('\n')) {
+      const m = line.match(/^(Rss|Pss|Shared_Clean|Shared_Dirty|Private_Clean|Private_Dirty|Anonymous|Swap):\s+(\d+)\s+kB/);
+      if (m) out[m[1]] = Number(m[2]) * 1024;
+    }
+  } catch {}
+  try {
+    for (const sp of require('v8').getHeapSpaceStatistics()) {
+      if (sp.space_name === 'code_space') out.CodeSpace = sp.space_size;
+    }
+  } catch {}
+  return out;
+}
+
+function memInfo() {
+  const mu = process.memoryUsage();
+  const children = {};
+  for (const [name, child] of Object.entries({ gateway: state.gateway, egress: state.singbox })) {
+    if (child && child.proc && child.proc.pid) children[name] = readRssBytes(child.proc.pid);
+  }
+  return {
+    rssBytes: mu.rss,
+    heapUsedBytes: mu.heapUsed,
+    heapTotalBytes: mu.heapTotal,
+    externalBytes: mu.external,
+    node: process.version,
+    proc: procSelfInfo(),
+    children,
+  };
+}
+
 async function status() {
   let gateway = null;
   try {
@@ -882,8 +1353,15 @@ async function status() {
       childMaxMB: LOG_CHILD_MAX_MB,
       maxAgeDays: LOG_MAX_AGE_DAYS,
     },
+    mem: memInfo(),
     gateway,
+    config: {
+      file: ENV_FILE ? ENV_FILE.file : '',
+      keys: ENV_FILE ? ENV_FILE.keys : [],
+      configEnvExists: fs.existsSync(path.join(LOG_DIR, 'config.env')),
+    },
     egress: state.egress,
+    egressFallbackToDirect: !!state.egressFallbackToDirect,
   };
 }
 
@@ -1017,6 +1495,7 @@ tick();setInterval(tick,5000);
 }
 
 const server = http.createServer((req, res) => {
+  learnHost(req);
   let u;
   try { u = new URL(req.url, 'http://localhost'); } catch { json(res, 400, { error: 'bad url' }); return; }
   if (u.pathname === '/healthz') {
@@ -1045,21 +1524,73 @@ server.requestTimeout = 0;
 server.headersTimeout = 65000;
 server.keepAliveTimeout = 65000;
 
+// Exit bookkeeping: panels kill the node with SIGINT/SIGTERM on every restart,
+// and after a restart the reason is only visible in the old log (which the
+// panel usually scrolls away). Record it so the NEXT boot can report why the
+// previous process died instead of leaving a silent gap.
+const EXIT_STATE_FILE = path.join(LOG_DIR, 'last-exit.json');
+let shuttingDown = false;
+
+function recordExit(signal, code) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.writeFileSync(EXIT_STATE_FILE, JSON.stringify({
+      signal: signal || '',
+      code: code == null ? null : code,
+      at: new Date().toISOString(),
+      uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
+      phase: state.phase,
+      egress: state.egress.ip || state.egressIp || '',
+    }, null, 2));
+  } catch {}
+}
+
+function reportPreviousExit() {
+  try {
+    const prev = JSON.parse(fs.readFileSync(EXIT_STATE_FILE, 'utf8'));
+    if (!prev || !prev.at) return;
+    const how = prev.signal ? `signal=${prev.signal}` : `code=${prev.code}`;
+    log(`previous exit: ${how} at ${prev.at} after ${prev.uptimeSec}s (phase=${prev.phase} egress=${prev.egress || 'none'})`);
+  } catch {}
+}
+
 async function shutdown(signal) {
+  if (shuttingDown) {
+    log(`${signal} received while already shutting down`);
+    return;
+  }
+  shuttingDown = true;
   log(`${signal} received, shutting down`);
+  recordExit(signal, 0);
   try { await stopAll(); } catch {}
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
 
+// Some panels send SIGINT when the console websocket detaches, which would
+// kill a perfectly healthy node and cost minutes of downtime. IGNORE_SIGINT=1
+// keeps the node alive on SIGINT; SIGTERM always stops it.
+const IGNORE_SIGINT = String(env.IGNORE_SIGINT || '') === '1';
 process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGINT', () => {
+  if (IGNORE_SIGINT) {
+    log('SIGINT ignored (IGNORE_SIGINT=1); node keeps running');
+    return;
+  }
+  shutdown('SIGINT');
+});
+// A normal shutdown already recorded the real signal; do not overwrite it.
+process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
+
+reportPreviousExit();
 
 server.listen(PORT, '0.0.0.0', () => {
+  if (ENV_FILE) log(`config file: ${ENV_FILE.file} (${ENV_FILE.applied} value(s) applied from ${ENV_FILE.keys.length} key(s))`);
   log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);
   if (!PUBLIC_URL) log('PUBLIC_URL not detected; set it for console node registration');
   startWatchdog();
   startLogSweeper();
+  startHeartbeat();
   startAll().catch((e) => log('bootstrap failed:', e.message));
 });
 
@@ -1160,15 +1691,7 @@ async function readUpdatePayload(body) {
     if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) {
       throw new Error('update url must be https');
     }
-    const r = await fetch(u.toString(), {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
-      headers: { 'user-agent': `zen-node/${VERSION}` },
-    });
-    if (!r.ok) throw new Error(`download status ${r.status}`);
-    const len = Number(r.headers.get('content-length') || 0);
-    if (len > UPDATE_MAX_BYTES) throw new Error('update too large');
-    buf = Buffer.from(await r.arrayBuffer());
+    buf = await fetchBuffer(u.toString(), 15000);
   } else {
     throw new Error('content or url required');
   }
@@ -1338,7 +1861,9 @@ function parseIni(text) {
     }
     const idx = line.indexOf('=');
     if (idx < 0 || !cur) continue;
-    out[cur][line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+    const key = line.slice(0, idx).trim().toLowerCase();
+    const value = line.slice(idx + 1).trim();
+    out[cur][key] = out[cur][key] ? `${out[cur][key]}, ${value}` : value;
   }
   return out;
 }
@@ -1351,21 +1876,27 @@ function wgcfToSingbox(text) {
   const publicKey = peer.publickey;
   if (!privateKey || !publicKey) throw new Error('wgcf profile missing PrivateKey/PublicKey');
 
-  const addresses = String(iface.address || '')
+  const forceV4 = String(env.WARP_FORCE_IPV4 || '') === '1';
+  const allAddresses = String(iface.address || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (addresses.length === 0) throw new Error('wgcf profile missing Address');
+  if (allAddresses.length === 0) throw new Error('wgcf profile missing Address');
+  const addresses = forceV4 ? allAddresses.filter((a) => !a.includes(':')) : allAddresses;
+  if (addresses.length === 0) throw new Error('wgcf profile has no IPv4 Address (WARP_FORCE_IPV4)');
 
   const mtu = Number(iface.mtu || 1280) || 1280;
-  const endpoint = String(peer.endpoint || 'engage.cloudflareclient.com:2408');
+  // 外层固定走 IPv4 anycast，避免 1.14 对 endpoint 域名的解析依赖；隧道内仍保留 v4+v6。
+  const endpoint = String(env.WARP_ENDPOINT || '162.159.192.1:2408');
   const m = endpoint.match(/^\[?([^\]]+?)\]?:(\d+)$/);
   const host = m ? m[1] : endpoint;
   const port = m ? Number(m[2]) : 2408;
-  const allowed = String(peer.allowedips || '0.0.0.0/0,::/0')
+  const allAllowed = String(peer.allowedips || '0.0.0.0/0,::/0')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const allowed = forceV4 ? allAllowed.filter((a) => !a.includes(':')) : allAllowed;
+  if (allowed.length === 0) throw new Error('wgcf profile has no IPv4 allowed_ips (WARP_FORCE_IPV4)');
 
   const wireguard = {
     type: 'wireguard',
@@ -1391,6 +1922,11 @@ function wgcfToSingbox(text) {
 
   return {
     log: { level: 'info' },
+    dns: {
+      servers: [{ type: 'https', tag: 'dns-remote', server: String(env.WARP_DNS || '1.1.1.1'), detour: 'warp' }],
+      final: 'dns-remote',
+      strategy: forceV4 ? 'ipv4_only' : String(env.WARP_DNS_STRATEGY || 'prefer_ipv6'),
+    },
     endpoints: [wireguard],
     inbounds: [{ type: 'mixed', tag: 'in', listen: '127.0.0.1', listen_port: EGRESS_PORT }],
     outbounds: [{ type: 'direct', tag: 'direct' }],
@@ -1437,4 +1973,237 @@ async function rotateEgress() {
   await startSingbox();
   if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('sing-box did not listen');
 }
+
+'use strict';
+
+// ---- link store ----------------------------------------------------------
+// Client links used to live only in API responses. They now have a dedicated
+// directory so they can be found over SFTP without guessing:
+//
+//   <LINKS_DIR>/relay.txt    vless-reality + tuic (vpngate-relay)
+//   <LINKS_DIR>/cf.txt       vless-ws over cloudflared (vpngate-cf)
+//   <LINKS_DIR>/tunnel.txt   public https origin for the node itself
+//   <LINKS_DIR>/all.txt      every link from every provider, one per line
+//
+// LINKS_DIR defaults to <LOG_DIR>/links. The directory is separate from the
+// log files on purpose: the log sweeper truncates *.log, and a link file must
+// never be truncated.
+
+const LINKS_DIR = path.resolve(env.LINKS_DIR || path.join(LOG_DIR, 'links'));
+const LINKS_ALL_FILE = path.join(LINKS_DIR, 'all.txt');
+
+// name -> { title, lines: string[], updatedAt }
+const linkEntries = new Map();
+
+function linksEnsureDir() {
+  try {
+    fs.mkdirSync(LINKS_DIR, { recursive: true, mode: 0o700 });
+  } catch {}
+}
+
+function linksFileFor(name) {
+  return path.join(LINKS_DIR, `${name}.txt`);
+}
+
+function linksRender(name) {
+  const e = linkEntries.get(name);
+  if (!e) return '';
+  const head = [
+    `# ${e.title || name}`,
+    `# template ${TEMPLATE} version ${VERSION}`,
+    `# updated ${e.updatedAt}`,
+    '',
+  ];
+  return head.concat(e.lines, ['']).join('\n');
+}
+
+async function linksFlushAll() {
+  const now = new Date().toISOString();
+  const blocks = [];
+  for (const [name, e] of linkEntries) {
+    blocks.push(`## ${name} (${e.updatedAt})`, ...e.lines, '');
+  }
+  const all = [
+    `# all client links`,
+    `# template ${TEMPLATE} version ${VERSION}`,
+    `# updated ${now}`,
+    '',
+  ].concat(blocks, ['']).join('\n');
+  try {
+    await fsp.writeFile(LINKS_ALL_FILE, all, { mode: 0o600 });
+  } catch (e) {
+    log('links all.txt write failed:', e.message);
+  }
+}
+
+// Replace one provider's links. Called every time that provider's state settles,
+// so the files always describe the live configuration and never a stale one.
+async function linksPut(name, lines, title) {
+  if (!name) return;
+  const arr = (Array.isArray(lines) ? lines : [lines])
+    .filter((l) => typeof l === 'string' && l.length > 0);
+  linkEntries.set(name, {
+    title: title || name,
+    lines: arr,
+    updatedAt: new Date().toISOString(),
+  });
+  linksEnsureDir();
+
+// Ship a commented config template next to the links, so a panel without env
+// var support has an obvious file to edit over SFTP.
+async function writeConfigTemplate() {
+  const file = path.join(LOG_DIR, 'config.env');
+  try {
+    if (fs.existsSync(file)) return;
+    const body = [
+      '# zen-node configuration',
+      '#',
+      '# This file is read at startup. A real environment variable with the same',
+      '# name wins over a value here, so panels that do support env vars keep',
+      '# working and can still override.',
+      '#',
+      '# Edit, then restart the node.',
+      '',
+      '# --- cloudflared tunnel (vpngate-cf / *-tunnel templates) ---',
+      '# quick tunnel: leave everything commented, a random *.trycloudflare.com',
+      '# hostname is issued automatically.',
+      '# CF_DISABLE=1',
+      '# named tunnel with your own hostname (dashboard-managed):',
+      '# CF_TUNNEL_TOKEN=eyJhIjoi...',
+      '# CF_HOSTNAME=node.example.com',
+      '# second node on the SAME tunnel, egressing from this host:',
+      '# CF_DIRECT_PATH=/direct',
+      '# CF_SPLIT_PORT=18091',
+      '# CF_DEMUX_PORT=18092',
+      '',
+      '# --- relay (vpngate-relay) ---',
+      '# Both must be ports the panel actually forwards to this container.',
+      '# node #1: egress through VPNGate',
+      '# RELAY_TCP_PORT=23456',
+      '# node #2: same credentials, egress direct from this host',
+      '# RELAY_DIRECT_PORT=23458',
+      '# RELAY_UDP_PORT=23457',
+      '# Domain is learned from the first request; pin it only if needed.',
+      '# RELAY_HOST=node.example.com',
+      '# PUBLIC_URL=https://node.example.com',
+      '',
+      '# --- vpngate pool ---',
+      '# VPNGATE_REFRESH_SEC=3600',
+      '# VPNGATE_KEEP_NODES=3',
+      '',
+      '# --- misc ---',
+      '# HEARTBEAT_SEC=300',
+      '# ALLOW_DIRECT_FALLBACK=0',
+      '',
+    ].join('\n');
+    await fsp.writeFile(file, body, { mode: 0o600 });
+    log(`config template written to ${file}`);
+  } catch (e) {
+    log('config template write failed:', e.message);
+  }
+}
+
+writeConfigTemplate().catch(() => {});
+  try {
+    await fsp.writeFile(linksFileFor(name), linksRender(name), { mode: 0o600 });
+  } catch (e) {
+    log(`links ${name}.txt write failed:`, e.message);
+  }
+  await linksFlushAll();
+  for (const l of arr) log(l);
+  log(`links updated: ${linksFileFor(name)}`);
+}
+
+async function linksRemove(name) {
+  linkEntries.delete(name);
+  try { await fsp.unlink(linksFileFor(name)); } catch {}
+  await linksFlushAll();
+}
+
+// Every link currently known, as a flat list, for the management API and for
+// the console to display without reading files.
+function linksView() {
+  const providers = {};
+  const all = [];
+  for (const [name, e] of linkEntries) {
+    providers[name] = { title: e.title, updatedAt: e.updatedAt, lines: e.lines };
+    all.push(...e.lines);
+  }
+  return {
+    dir: LINKS_DIR,
+    allFile: LINKS_ALL_FILE,
+    files: [...linkEntries.keys()].map((n) => linksFileFor(n)),
+    links: all,
+    providers,
+  };
+}
+
+linksEnsureDir();
+
+// A node with no relay/tunnel still needs a file saying where it is, otherwise
+// the directory looks broken instead of "nothing to publish here".
+async function linksWriteBootstrap() {
+  const base = PUBLIC_URL || '';
+  const lines = base
+    ? [`url=${base}`, `healthz=${base}/healthz`, `status=${base}/_zen/node/v1/status`]
+    : [`# no public url: set PUBLIC_URL, or enable a tunnel template (CF_QUICK=1)`];
+  await linksPut('node', lines, 'node public address');
+}
+
+// /links on the management API: the same data, without reading the filesystem.
+handleControl = (function (orig) {
+  return async function (req, res, u) {
+    const p = u.pathname.slice('/_zen/node/v1'.length) || '/';
+    if (p === '/links' || p.startsWith('/links/')) {
+      if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
+      if (req.method === 'POST' && p === '/links/refresh') {
+        await linksWriteBootstrap();
+      }
+      return json(res, 200, linksView());
+    }
+    return orig(req, res, u);
+  };
+})(handleControl);
+
+manifest = (function (orig) {
+  return function () {
+    const m = orig();
+    if (!m.capabilities.includes('links')) m.capabilities.push('links');
+    m.linksPath = '/_zen/node/v1/links';
+    m.linksDir = LINKS_DIR;
+    return m;
+  };
+})(manifest);
+
+status = (function (orig) {
+  return async function () {
+    const s = await orig();
+    s.links = { dir: LINKS_DIR, providers: [...linkEntries.keys()] };
+    return s;
+  };
+})(status);
+
+// The node address may only become known once a real request arrives.
+onPublicUrlLearned = (function (prev) {
+  return function (url) {
+    linksPut('node', [
+      `url=${url}`,
+      `healthz=${url}/healthz`,
+      `status=${url}/_zen/node/v1/status`,
+      `manifest=${url}/_zen/node/v1/manifest`,
+    ], 'node public address').catch((e) => log('links node update failed:', e.message));
+    if (typeof prev === 'function') {
+      try { prev(url); } catch (e) { log('public url hook failed:', e.message); }
+    }
+  };
+})(onPublicUrlLearned);
+
+startAll = (function (orig) {
+  return async function () {
+    // Publish the node's own address even when bootstrap fails: the links
+    // directory must never be empty just because the egress is unhappy.
+    await linksWriteBootstrap().catch((e) => log('links bootstrap failed:', e.message));
+    return orig();
+  };
+})(startAll);
 

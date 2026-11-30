@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate
- * Version:  2026.11.27.1
+ * Version:  2026.12.02.1
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -32,20 +32,92 @@
  */
 
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { Readable, Transform } = require('stream');
+const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 
+// Keep idle socket buffers bounded; the default agent keeps up to 256 free
+// sockets alive, which shows up as RSS on long-running small hosts.
+http.globalAgent.maxSockets = 32;
+http.globalAgent.maxFreeSockets = 4;
+http.globalAgent.keepAliveMsecs = 1000;
+
 const TEMPLATE = 'vpngate';
-const VERSION = '2026.11.27.8';
+const VERSION = '2026.12.02.1';
 const DEFAULT_NODE_ID = 'vpngate-1';
 const DEFAULT_ALLOW_FALLBACK = true;
-const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
+const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
+
+// ---- config file ---------------------------------------------------------
+// Many panels give you SFTP but no way to set environment variables. Read a
+// plain `KEY=value` file so a token or a port can be configured by editing one
+// file, no panel support required.
+//
+// Lookup order (first existing wins, values from it are applied):
+//   ./.zen.env, ./.zen/config.env, $LOG_DIR/config.env
+// Real environment variables always win over the file, so a panel that does
+// support env vars keeps working and can still override.
+function parseEnvFile(text) {
+  const out = {};
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    // Strip an inline comment only when it is preceded by whitespace.
+    val = val.replace(/\s+#.*$/, '');
+    out[key] = val;
+  }
+  return out;
+}
+
+function loadEnvFile() {
+  const bootLogDir = path.resolve(process.env.LOG_DIR || '.zen');
+  const candidates = [
+    // next to index.js -- works no matter where the process is started from
+    path.join(process.cwd(), '.zen.env'),
+    path.join(bootLogDir, 'config.env'),
+    // the default state dir, for a host that keeps LOG_DIR untouched
+    path.resolve('.zen', 'config.env'),
+  ];
+  // De-duplicate while preserving order, so a repeated candidate cannot hide a
+  // later one.
+  const seen = new Set();
+  const unique = candidates.filter((f) => {
+    const k = path.resolve(f);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  for (const file of unique) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = parseEnvFile(fs.readFileSync(file, 'utf8'));
+      let applied = 0;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (process.env[k] != null && process.env[k] !== '') continue;
+        process.env[k] = v;
+        applied++;
+      }
+      return { file, applied, keys: Object.keys(parsed) };
+    } catch {}
+  }
+  return null;
+}
+
+const ENV_FILE = loadEnvFile();
 
 const env = process.env;
 // PORT 是通用约定；Pterodactyl/KataBump 一类面板用 SERVER_PORT。
@@ -70,6 +142,22 @@ const EGRESS_MODE = String(env.EGRESS_MODE || 'auto').toLowerCase() === 'direct'
 let ALLOW_DIRECT_FALLBACK = env.ALLOW_DIRECT_FALLBACK == null ? DEFAULT_ALLOW_FALLBACK : env.ALLOW_DIRECT_FALLBACK !== '0';
 let MAX_RUN_SEC = Number(env.MAX_RUN_SEC || 0);
 let PROBE_INTERVAL_SEC = Math.max(30, Number(env.PROBE_INTERVAL_SEC || 300));
+const ROTATE_429_GRACE_SEC = Math.max(0, Number(env.ROTATE_429_GRACE_SEC == null ? 90 : env.ROTATE_429_GRACE_SEC));
+const BOOT_PROBE_TRIES = Math.max(0, Number(env.BOOT_PROBE_TRIES == null ? 8 : env.BOOT_PROBE_TRIES));
+const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC || 60));
+// Boot probing: a 429 means the free quota for this egress IP is gone, so it
+// is worth rotating. Anything else (timeout / 5xx / socket error) is usually a
+// cold gateway or a transient blip -- retry the same egress instead of burning
+// a fresh WARP account on every attempt.
+const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
+const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
+const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
+// How many times a 429 may be answered with a fresh gateway session before the
+// egress is rotated. 429 is a per-session free-quota answer, so rotating first
+// burned a 30-60s pool walk for a condition that a new session clears.
+const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
+const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
+const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
 let ROTATE_429_THRESHOLD = Math.max(0, Number(env.ROTATE_429_THRESHOLD == null ? 1 : env.ROTATE_429_THRESHOLD));
 let ROTATE_EGRESS_FAILS = Math.max(1, Number(env.ROTATE_EGRESS_FAILS || 3));
@@ -100,7 +188,44 @@ function resolvePublicUrl() {
   if (env.ZEABUR_WEB_URL) return clean(env.ZEABUR_WEB_URL);
   return '';
 }
-const PUBLIC_URL = resolvePublicUrl();
+let PUBLIC_URL = resolvePublicUrl();
+
+// Host learning: a request that reaches us already carries the host the client
+// used, so the public address does not need to be configured by hand. Only an
+// explicit PUBLIC_URL wins over what we observe. Ignored for loopback and bare
+// IPs, which describe the panel's internal plumbing rather than the node.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1', '[::1]']);
+let learnedHost = '';
+
+function hostFromRequest(req) {
+  const raw = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim();
+  if (!raw) return '';
+  const host = raw.replace(/:\d+$/, '').toLowerCase();
+  if (!host || LOOPBACK_HOSTS.has(host)) return '';
+  if (/^[0-9.]+$/.test(host) || host.includes(':')) return ''; // bare IPv4/IPv6
+  return host;
+}
+
+// Templates override this to republish links once the host is known.
+let onPublicUrlLearned = null;
+
+// Adopt the observed host unless the operator pinned PUBLIC_URL.
+function learnHost(req) {
+  if (env.PUBLIC_URL || !req) return;
+  if (PUBLIC_URL) return;
+  const host = hostFromRequest(req);
+  if (!host || host === learnedHost) return;
+  learnedHost = host;
+  // Behind a TLS terminator the client spoke https even though we listen plain.
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  PUBLIC_URL = `${proto === 'https' || req.socket && req.socket.encrypted ? 'https' : 'http'}://${host}`;
+  log(`public url learned from request: ${PUBLIC_URL}`);
+  state.learnedPublicUrl = PUBLIC_URL;
+  if (typeof onPublicUrlLearned === 'function') {
+    try { onPublicUrlLearned(PUBLIC_URL); } catch (e) { log('public url hook failed:', e.message); }
+  }
+}
+
 
 const LOG_FILE = path.join(LOG_DIR, 'node.log');
 const ring = [];
@@ -109,7 +234,9 @@ let logOps = 0;
 
 function redact(line) {
   let s = String(line);
-  if (NODE_TOKEN) s = s.split(NODE_TOKEN).join('***');
+  // Only redact tokens long enough not to shred every word in the log
+  // (a 1-2 char token would otherwise rewrite most of the message).
+  if (NODE_TOKEN && NODE_TOKEN.length >= 8) s = s.split(NODE_TOKEN).join('***');
   s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+\/=-]+/gi, '$1***');
   s = s.replace(/(private_key|PrivateKey|privatekey)(["'\s:=]+)[^\s"',]+/g, '$1$2***');
   return s;
@@ -155,7 +282,7 @@ function sweepLogs() {
     }
     if (st.size <= maxBytes) continue;
     try {
-      const keep = Math.min(st.size, 256 * 1024);
+      const keep = Math.min(st.size, 128 * 1024);
       const fd = fs.openSync(p, 'r');
       const buf = Buffer.alloc(keep);
       try { fs.readSync(fd, buf, 0, keep, st.size - keep); } finally { fs.closeSync(fd); }
@@ -181,7 +308,7 @@ function log(...args) {
   const safe = redact(line);
   console.log(safe);
   ring.push(safe);
-  if (ring.length > 500) ring.shift();
+  if (ring.length > 200) ring.shift();
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
     fs.appendFileSync(LOG_FILE, safe + '\n');
@@ -199,14 +326,52 @@ function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-async function fetchBuffer(url, timeoutMs = 180000) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'user-agent': `zen-node/${VERSION}` },
+// Use the core http/https modules instead of the global fetch (undici).
+// undici costs ~5MB RSS and is only needed for a handful of asset downloads.
+function openDownload(url, timeoutMs, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const mod = u.protocol === 'https:' ? require('https') : http;
+    const req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: { 'user-agent': `zen-node/${VERSION}`, 'accept-encoding': 'identity' },
+      timeout: timeoutMs,
+    }, (res) => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location && redirects > 0) {
+        res.resume();
+        let next;
+        try { next = new URL(res.headers.location, url).toString(); } catch { reject(new Error(`bad redirect from ${url}`)); return; }
+        resolve(openDownload(next, timeoutMs, redirects - 1));
+        return;
+      }
+      if (code < 200 || code >= 300) {
+        res.resume();
+        reject(new Error(`GET ${url} -> ${code}`));
+        return;
+      }
+      resolve(res);
+    });
+    req.on('timeout', () => req.destroy(new Error(`GET ${url} timeout`)));
+    req.on('error', reject);
+    req.end();
   });
-  if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+}
+
+async function fetchBuffer(url, timeoutMs = 180000) {
+  const res = await openDownload(url, timeoutMs);
+  const chunks = [];
+  try {
+    for await (const chunk of res) chunks.push(chunk);
+  } catch (e) {
+    res.destroy();
+    throw e;
+  }
+  return Buffer.concat(chunks);
 }
 
 async function fetchText(url, timeoutMs = 30000) {
@@ -243,12 +408,7 @@ function sha256File(file) {
 }
 
 async function downloadToFile(url, dest, want, executable) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(600000),
-    headers: { 'user-agent': `zen-node/${VERSION}` },
-  });
-  if (!res.ok || !res.body) throw new Error(`GET ${url} -> ${res.status}`);
+  const res = await openDownload(url, 600000);
   const tmp = `${dest}.part-${process.pid}-${Date.now()}`;
   const hash = crypto.createHash('sha256');
   const hasher = new Transform({
@@ -259,7 +419,7 @@ async function downloadToFile(url, dest, want, executable) {
   });
   try {
     await pipeline(
-      Readable.fromWeb(res.body),
+      res,
       hasher,
       fs.createWriteStream(tmp, { mode: executable ? 0o755 : 0o644 }),
     );
@@ -453,7 +613,99 @@ function httpGetJson(port, pathname, timeoutMs = 5000) {
   });
 }
 
+function httpPostJson(port, pathname, body, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    const data = Buffer.from(body);
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: pathname,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': data.length,
+        authorization: 'Bearer public',
+        'user-agent': `zen-node/${VERSION}`,
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: text }));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+async function probeChat() {
+  const body = JSON.stringify({
+    model: PROBE_MODEL,
+    messages: [{ role: 'user', content: '只回复 ok' }],
+    max_tokens: 8,
+    stream: true,
+  });
+  return httpPostJson(ZEN_PORT, '/v1/chat/completions', body, BOOT_PROBE_TIMEOUT_SEC * 1000);
+}
+
+// An HTTP proxy needs CONNECT for https targets; sending an absolute
+// https:// URL in a plain GET only ever works for http.
+function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${host}:${port}`,
+      headers: { Host: `${host}:${port}` },
+      timeout: timeoutMs,
+    });
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`CONNECT ${res.statusCode}`));
+        return;
+      }
+      resolve(socket);
+    });
+    req.on('timeout', () => req.destroy(new Error('connect timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
+  return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
+    .then((socket) => new Promise((resolve, reject) => {
+      const u = new URL(targetUrl);
+      const req = https.request({
+        host: u.hostname,
+        port: 443,
+        method: 'GET',
+        path: u.pathname + (u.search || ''),
+        headers: { Host: u.host, 'User-Agent': `zen-node/${VERSION}` },
+        timeout: timeoutMs,
+        // The tunnel is already established; reuse it instead of dialing out.
+        createConnection: () => socket,
+        agent: false,
+      }, (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      });
+      req.on('timeout', () => req.destroy(new Error('timeout')));
+      req.on('error', reject);
+      req.end();
+    }));
+}
+
 function proxyHttpGet(proxyPort, targetUrl, timeoutMs = 10000) {
+  if (String(targetUrl).startsWith('https://')) {
+    return proxyHttpsGet(proxyPort, targetUrl, timeoutMs);
+  }
   return new Promise((resolve, reject) => {
     const u = new URL(targetUrl);
     const req = http.request({
@@ -556,12 +808,43 @@ async function stopEgress() {
   if (!state.singbox) state.egress.state = 'stopped';
 }
 
+// Plain http is blocked by an increasing number of paths (CF, campus proxies,
+// some VPN exits answer 502). Keep http first for speed, but the https variants
+// are what actually decides on a restricted host.
 const EGRESS_CHECK_URLS = [
   'http://api.ipify.org',
+  'https://api.ipify.org',
   'http://icanhazip.com',
+  'https://icanhazip.com',
   'http://checkip.amazonaws.com',
+  'https://checkip.amazonaws.com',
+  'https://ipinfo.io/ip',
   'http://ipinfo.io/ip',
 ];
+
+// AAAA-only hosts: a 200 with an IPv6 body proves the tunnel really carries
+// IPv6 instead of the shared IPv4 NAT pool.
+const EGRESS_IPV6_URLS = [
+  'http://ipv6.icanhazip.com/',
+  'http://api6.ipify.org/',
+];
+
+let lastIpv6Probe = 0;
+
+async function probeIpv6() {
+  for (const url of EGRESS_IPV6_URLS) {
+    try {
+      const r = await proxyHttpGet(EGRESS_PORT, url, 6000);
+      const ip = String(r.body || '').trim().split(/\s+/)[0];
+      if (r.status === 200 && ip.includes(':') && /^[0-9a-f:]+$/i.test(ip)) {
+        state.egress.ip6 = ip;
+        return ip;
+      }
+    } catch {}
+  }
+  state.egress.ip6 = '';
+  return '';
+}
 
 async function verifyEgress(timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
@@ -576,6 +859,10 @@ async function verifyEgress(timeoutMs = 30000) {
           state.egress.state = 'running';
           state.egress.lastCheck = new Date().toISOString();
           state.lastEgressCheck = Date.now();
+          if (Date.now() - lastIpv6Probe > 600000) {
+            lastIpv6Probe = Date.now();
+            probeIpv6().catch(() => {});
+          }
           return true;
         }
         last = `${url} status=${r.status} body=${String(r.body || '').slice(0, 40)}`;
@@ -589,6 +876,41 @@ async function verifyEgress(timeoutMs = 30000) {
   state.egress.state = 'error';
   state.egress.lastCheck = new Date().toISOString();
   return false;
+}
+
+// Drop the stored gateway session so the next request registers a new one.
+// opencode.ai's free quota is attached to the session, not the exit IP, which is
+// why a 429 survived a full node rotation.
+async function resetGatewaySession() {
+  const p = path.join(LOG_DIR, 'shim_sessions.json');
+  let count = 0;
+  try {
+    const raw = await fsp.readFile(p, 'utf8');
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object') {
+      const ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
+      count = ids.length;
+      if (ids.length) {
+        // Keep a record: a reused poisoned session must be diagnosable later.
+        try {
+          await fsp.appendFile(
+            path.join(LOG_DIR, 'poison_archive.txt'),
+            `# window ended ${new Date().toISOString()} (${ids.length} ids) [reset]\n${ids.join('\n')}\n`,
+          );
+        } catch {}
+      }
+    }
+  } catch {}
+  await fsp.writeFile(p, '{}');
+  // The gateway keeps the session in memory, so restart it to force a re-register.
+  if (state.gateway && !state.gateway.exited) {
+    try { await state.gateway.stop(); } catch {}
+    state.gateway = null;
+    await sleep(500);
+    startGateway(EGRESS_MODE === 'auto');
+  }
+  log(`gateway session reset (${count} dropped)`);
+  return count;
 }
 
 function startGateway(useProxy) {
@@ -660,8 +982,12 @@ async function startAll() {
       } catch (e) {
         state.lastError = e.message;
         log('egress failed:', e.message);
-        if (!ALLOW_DIRECT_FALLBACK) throw e;
-        log('falling back to direct egress');
+        if (!ALLOW_DIRECT_FALLBACK) {
+          log('egress failed and direct fallback is disabled; not exposing the host IP');
+          throw e;
+        }
+        log('falling back to direct egress (host IP; set ALLOW_DIRECT_FALLBACK=0 to forbid)');
+        state.egressFallbackToDirect = true;
         await stopEgress();
       }
     }
@@ -674,6 +1000,70 @@ async function startAll() {
     state.up429 = Number((health.stats && health.stats.up429) || 0);
     state.up429Base = state.up429;
     state.lastRotateAt = Date.now();
+    if (useProxy && BOOT_PROBE_TRIES > 0) {
+      let bootOk = false;
+      let bootFails = 0;
+      let bootRotations = 0;
+      let sessionResets = 0;
+      for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
+        let r = null;
+        try {
+          r = await probeChat();
+        } catch (e) {
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} error: ${e.message}`);
+        }
+        const code = r ? r.status : 0;
+        if (code === 200) {
+          bootOk = true;
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200`);
+          break;
+        }
+        bootFails++;
+        log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${code} ${r ? r.body.slice(0, 160) : ''}`);
+        if (attempt >= BOOT_PROBE_TRIES) break;
+        // A 429 is a per-session free-quota answer, so the first reaction must
+        // be a fresh session on the same exit -- not a 30-60s node rotation
+        // that lands on an equally exhausted node. Only rotate once the session
+        // retries are spent.
+        if (code === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
+          sessionResets++;
+          log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
+          try {
+            await resetGatewaySession();
+          } catch (e) {
+            log('session reset failed:', (e && e.message) || String(e));
+          }
+          continue;
+        }
+        const canRotate = code === 429
+          && bootFails >= BOOT_PROBE_ROTATE_MIN
+          && bootRotations < BOOT_PROBE_MAX_ROTATE;
+        if (!canRotate) {
+          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+          continue;
+        }
+        bootRotations++;
+        bootFails = 0;
+        log(`boot probe rotating egress (${bootRotations}/${BOOT_PROBE_MAX_ROTATE})`);
+        try {
+          await rotateEgress('429');
+        } catch (e) {
+          log('boot rotate failed:', e.message);
+          await sleep(2000);
+          continue;
+        }
+        if (state.gateway) await state.gateway.stop();
+        startGateway(true);
+        const h2 = await waitGatewayHealth(120000);
+        if (!h2) throw new Error('gateway health timeout after boot rotate');
+        state.gatewayHealth = h2;
+        state.up429 = Number((h2.stats && h2.stats.up429) || 0);
+        state.up429Base = state.up429;
+        state.egressIp = h2.egress_ip || state.egress.ip || '';
+        state.lastRotateAt = Date.now();
+      }
+      if (!bootOk) throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+    }
     state.phase = 'running';
     log(`running template=${TEMPLATE} node=${NODE_ID} egress=${useProxy ? state.egress.ip : 'direct'} run=${state.runId}`);
   } catch (e) {
@@ -746,6 +1136,31 @@ let watchdogTimer = null;
 let gwFails = 0;
 let egressFails = 0;
 
+// Heartbeat: one line every HEARTBEAT_SEC so a silent log means a dead node
+// rather than a healthy idle one. Cheap: no network, no child spawn.
+let heartbeatTimer = null;
+let lastHeartbeatAt = 0;
+function heartbeatLine() {
+  const now = Date.now();
+  lastHeartbeatAt = now;
+  const up = Math.round((now - state.startedAt) / 1000);
+  const since = state.lastRotateAt ? Math.round((now - state.lastRotateAt) / 1000) : -1;
+  log(`heartbeat phase=${state.phase} up=${up}s egress=${state.egress.ip || state.egressIp || 'none'}`
+    + ` ip6=${state.egress.ip6 || 'none'} up429=${state.up429} lastRotate=${since < 0 ? 'never' : since + 's ago'}`);
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer || HEARTBEAT_SEC <= 0) return;
+  // One line immediately so the log proves liveness from the very first second
+  // instead of staying silent for the whole first interval.
+  heartbeatLine();
+  heartbeatTimer = setInterval(() => {
+    if (Date.now() - lastHeartbeatAt < HEARTBEAT_SEC * 1000) return;
+    heartbeatLine();
+  }, Math.min(60000, HEARTBEAT_SEC * 1000));
+  if (heartbeatTimer.unref) heartbeatTimer.unref();
+}
+
 function startWatchdog() {
   if (watchdogTimer) return;
   watchdogTimer = setInterval(async () => {
@@ -773,8 +1188,14 @@ function startWatchdog() {
       const up429 = Number((h.json.stats && h.json.stats.up429) || 0);
       state.up429 = up429;
       if (ROTATE_429_THRESHOLD > 0 && up429 - state.up429Base >= ROTATE_429_THRESHOLD) {
-        log(`watchdog: up429 ${state.up429Base} -> ${up429} (threshold ${ROTATE_429_THRESHOLD}), rotating`);
-        await rotate('429');
+        const age = Date.now() - (state.startedAtGateway || 0);
+        if (ROTATE_429_GRACE_SEC > 0 && age < ROTATE_429_GRACE_SEC * 1000) {
+          state.up429Base = up429;
+          log(`watchdog: ignoring 429 during ${ROTATE_429_GRACE_SEC}s startup grace (${up429})`);
+        } else {
+          log(`watchdog: up429 ${state.up429Base} -> ${up429} (threshold ${ROTATE_429_THRESHOLD}), rotating`);
+          await rotate('429');
+        }
       }
     }
 
@@ -855,6 +1276,56 @@ function manifest() {
   };
 }
 
+function readRssBytes(pid) {
+  try {
+    const statm = fs.readFileSync(`/proc/${pid}/statm`, 'utf8').trim().split(/\s+/);
+    return Number(statm[1]) * 4096;
+  } catch {
+    return 0;
+  }
+}
+
+function procSelfInfo() {
+  const out = {};
+  try {
+    const s = fs.readFileSync('/proc/self/status', 'utf8');
+    for (const line of s.split('\n')) {
+      const m = line.match(/^(VmRSS|VmHWM|VmSize|RssAnon|RssFile|RssShmem|Threads):\s+(\d+)(?:\s+kB)?/);
+      if (m) out[m[1]] = Number(m[2]) * (m[1] === 'Threads' ? 1 : 1024);
+    }
+  } catch {}
+  try {
+    const s = fs.readFileSync('/proc/self/smaps_rollup', 'utf8');
+    for (const line of s.split('\n')) {
+      const m = line.match(/^(Rss|Pss|Shared_Clean|Shared_Dirty|Private_Clean|Private_Dirty|Anonymous|Swap):\s+(\d+)\s+kB/);
+      if (m) out[m[1]] = Number(m[2]) * 1024;
+    }
+  } catch {}
+  try {
+    for (const sp of require('v8').getHeapSpaceStatistics()) {
+      if (sp.space_name === 'code_space') out.CodeSpace = sp.space_size;
+    }
+  } catch {}
+  return out;
+}
+
+function memInfo() {
+  const mu = process.memoryUsage();
+  const children = {};
+  for (const [name, child] of Object.entries({ gateway: state.gateway, egress: state.singbox })) {
+    if (child && child.proc && child.proc.pid) children[name] = readRssBytes(child.proc.pid);
+  }
+  return {
+    rssBytes: mu.rss,
+    heapUsedBytes: mu.heapUsed,
+    heapTotalBytes: mu.heapTotal,
+    externalBytes: mu.external,
+    node: process.version,
+    proc: procSelfInfo(),
+    children,
+  };
+}
+
 async function status() {
   let gateway = null;
   try {
@@ -882,8 +1353,15 @@ async function status() {
       childMaxMB: LOG_CHILD_MAX_MB,
       maxAgeDays: LOG_MAX_AGE_DAYS,
     },
+    mem: memInfo(),
     gateway,
+    config: {
+      file: ENV_FILE ? ENV_FILE.file : '',
+      keys: ENV_FILE ? ENV_FILE.keys : [],
+      configEnvExists: fs.existsSync(path.join(LOG_DIR, 'config.env')),
+    },
     egress: state.egress,
+    egressFallbackToDirect: !!state.egressFallbackToDirect,
   };
 }
 
@@ -1017,6 +1495,7 @@ tick();setInterval(tick,5000);
 }
 
 const server = http.createServer((req, res) => {
+  learnHost(req);
   let u;
   try { u = new URL(req.url, 'http://localhost'); } catch { json(res, 400, { error: 'bad url' }); return; }
   if (u.pathname === '/healthz') {
@@ -1045,21 +1524,73 @@ server.requestTimeout = 0;
 server.headersTimeout = 65000;
 server.keepAliveTimeout = 65000;
 
+// Exit bookkeeping: panels kill the node with SIGINT/SIGTERM on every restart,
+// and after a restart the reason is only visible in the old log (which the
+// panel usually scrolls away). Record it so the NEXT boot can report why the
+// previous process died instead of leaving a silent gap.
+const EXIT_STATE_FILE = path.join(LOG_DIR, 'last-exit.json');
+let shuttingDown = false;
+
+function recordExit(signal, code) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.writeFileSync(EXIT_STATE_FILE, JSON.stringify({
+      signal: signal || '',
+      code: code == null ? null : code,
+      at: new Date().toISOString(),
+      uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
+      phase: state.phase,
+      egress: state.egress.ip || state.egressIp || '',
+    }, null, 2));
+  } catch {}
+}
+
+function reportPreviousExit() {
+  try {
+    const prev = JSON.parse(fs.readFileSync(EXIT_STATE_FILE, 'utf8'));
+    if (!prev || !prev.at) return;
+    const how = prev.signal ? `signal=${prev.signal}` : `code=${prev.code}`;
+    log(`previous exit: ${how} at ${prev.at} after ${prev.uptimeSec}s (phase=${prev.phase} egress=${prev.egress || 'none'})`);
+  } catch {}
+}
+
 async function shutdown(signal) {
+  if (shuttingDown) {
+    log(`${signal} received while already shutting down`);
+    return;
+  }
+  shuttingDown = true;
   log(`${signal} received, shutting down`);
+  recordExit(signal, 0);
   try { await stopAll(); } catch {}
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
 
+// Some panels send SIGINT when the console websocket detaches, which would
+// kill a perfectly healthy node and cost minutes of downtime. IGNORE_SIGINT=1
+// keeps the node alive on SIGINT; SIGTERM always stops it.
+const IGNORE_SIGINT = String(env.IGNORE_SIGINT || '') === '1';
 process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGINT', () => {
+  if (IGNORE_SIGINT) {
+    log('SIGINT ignored (IGNORE_SIGINT=1); node keeps running');
+    return;
+  }
+  shutdown('SIGINT');
+});
+// A normal shutdown already recorded the real signal; do not overwrite it.
+process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
+
+reportPreviousExit();
 
 server.listen(PORT, '0.0.0.0', () => {
+  if (ENV_FILE) log(`config file: ${ENV_FILE.file} (${ENV_FILE.applied} value(s) applied from ${ENV_FILE.keys.length} key(s))`);
   log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);
   if (!PUBLIC_URL) log('PUBLIC_URL not detected; set it for console node registration');
   startWatchdog();
   startLogSweeper();
+  startHeartbeat();
   startAll().catch((e) => log('bootstrap failed:', e.message));
 });
 
@@ -1160,15 +1691,7 @@ async function readUpdatePayload(body) {
     if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) {
       throw new Error('update url must be https');
     }
-    const r = await fetch(u.toString(), {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
-      headers: { 'user-agent': `zen-node/${VERSION}` },
-    });
-    if (!r.ok) throw new Error(`download status ${r.status}`);
-    const len = Number(r.headers.get('content-length') || 0);
-    if (len > UPDATE_MAX_BYTES) throw new Error('update too large');
-    buf = Buffer.from(await r.arrayBuffer());
+    buf = await fetchBuffer(u.toString(), 15000);
   } else {
     throw new Error('content or url required');
   }
@@ -1320,13 +1843,24 @@ async function handleRollback(req, res) {
 
 const PYTHON_BIN = env.PYTHON_BIN || 'python3';
 const VPNGATE_CSV_URL = env.VPNGATE_CSV_URL || 'https://www.vpngate.net/api/iphone/';
-// Pterodactyl/KataBump containers have a low thread/process limit; keep the
-// probe pool small there. Override with VPNGATE_* when the host allows more.
-const PANEL_HOST = !!(env.SERVER_PORT || env.P_SERVER_PORT || env.KATABUMP_PORT);
-const VPNGATE_MAX_CANDIDATES = Math.max(1, Number(env.VPNGATE_MAX_CANDIDATES || (PANEL_HOST ? 10 : 35)));
-const VPNGATE_CONCURRENCY = Math.max(1, Number(env.VPNGATE_CONCURRENCY || (PANEL_HOST ? 4 : 20)));
-const VPNGATE_PHASE1_CONCURRENCY = Math.max(1, Number(env.VPNGATE_PHASE1_CONCURRENCY || (PANEL_HOST ? 12 : 50)));
+// Keep the published selector's budget. Shrinking it on panel hosts (4 workers
+// instead of 20) meant phase two almost never reached a 200 node, so every
+// reselect fell through to the "keep the first alive nodes" path and wrote
+// known-429 nodes into the pool -- the node then booted straight into 429/502.
+// Concurrency here costs processes, not the panel's own limits; override with
+// VPNGATE_* if a host really cannot take it.
+const VPNGATE_MAX_CANDIDATES = Math.max(1, Number(env.VPNGATE_MAX_CANDIDATES || 35));
+const VPNGATE_CONCURRENCY = Math.max(1, Number(env.VPNGATE_CONCURRENCY || 20));
+const VPNGATE_PHASE1_CONCURRENCY = Math.max(1, Number(env.VPNGATE_PHASE1_CONCURRENCY || 50));
 const VPNGATE_KEEP_NODES = Math.max(1, Number(env.VPNGATE_KEEP_NODES || 3));
+// Full pool refresh: re-download the CSV and re-probe every candidate, instead
+// of only walking the previously verified list. 0 disables it.
+const VPNGATE_REFRESH_SEC = Math.max(0, Number(env.VPNGATE_REFRESH_SEC == null ? 3600 : env.VPNGATE_REFRESH_SEC));
+// Skip a refresh while the current node is this fresh and healthy, so a busy
+// pool does not get torn down for nothing.
+const VPNGATE_REFRESH_MIN_AGE_SEC = Math.max(0, Number(env.VPNGATE_REFRESH_MIN_AGE_SEC || 1800));
+// Pool size below which a refresh is forced regardless of age.
+const VPNGATE_REFRESH_MIN_POOL = Math.max(1, Number(env.VPNGATE_REFRESH_MIN_POOL || 1));
 
 let vpngatePreflightDone = false;
 let vpngateIdx = 0;
@@ -1370,8 +1904,32 @@ async function ensureTemplateAssets() {
   await ensureAsset('probe_and_select_vpngate.py', `${ASSETS_BASE_URL}/probe_and_select_vpngate.py`, false, SCRIPT_DIR);
 }
 
+async function applyVpngateDns(outPath) {
+  try {
+    const cfg = JSON.parse(await fsp.readFile(outPath, 'utf8'));
+    const detour = (cfg.endpoints && cfg.endpoints[0] && cfg.endpoints[0].tag) || (cfg.route && cfg.route.final) || 'vpngate-active';
+    cfg.dns = {
+      servers: [{ type: 'https', tag: 'dns-remote', server: String(env.VPNGATE_DNS || '1.1.1.1'), detour }],
+      final: 'dns-remote',
+      strategy: 'prefer_ipv4',
+    };
+    await fsp.writeFile(outPath, JSON.stringify(cfg, null, 2));
+  } catch (e) {
+    log('vpngate dns inject failed:', e.message);
+  }
+}
+
+// The selector hardcodes /tmp/verified_nodes.json. /tmp is wiped on container
+// restart, which silently left the node with no pool to rotate through; move it
+// next to the rest of the node state.
+const VPNGATE_VERIFIED_PATH = path.join(LOG_DIR, 'verified_nodes.json');
+
 async function runVpngateSelect() {
   await preflightVpngate();
+  // Verify/fetch the selector every run. ensureTemplateAssets() existed but was
+  // never called, so a host kept whatever copy it installed on day one -- a
+  // fixed selector could never reach it.
+  await ensureTemplateAssets();
   const csvPath = path.join(LOG_DIR, 'vpngate.csv');
   log('fetching VPNGate CSV');
   const csv = await fetchBuffer(VPNGATE_CSV_URL, 60000);
@@ -1398,24 +1956,88 @@ async function runVpngateSelect() {
     logFile: path.join(LOG_DIR, 'vpngate-select.log'),
     timeoutMs: 15 * 60 * 1000,
   });
-  if (code !== 0) throw new Error(`vpngate select exited ${code}`);
+  if (code !== 0) {
+    // The selector now refuses to emit a config when nothing passed the live
+    // 200 probe (it used to write the same nodes it had just rejected, which
+    // is where the boot-time 429 loop came from). Treat it as a retryable
+    // condition with a clear message instead of a bare exit code.
+    throw new Error(
+      `vpngate select found no live node (exit ${code}); see ${path.join(LOG_DIR, 'vpngate-select.log')}`,
+    );
+  }
   if (!fs.existsSync(outPath)) throw new Error('vpngate select produced no sb.json');
+  await applyVpngateDns(outPath);
+  // The selector writes next to its --output (our LOG_DIR) and mirrors to /tmp.
+  // Copy only if it landed in /tmp instead; never fail the boot over this.
+  try {
+    if (!fs.existsSync(VPNGATE_VERIFIED_PATH)) {
+      await fsp.copyFile('/tmp/verified_nodes.json', VPNGATE_VERIFIED_PATH);
+    }
+  } catch (e) {
+    log('verified nodes shadow copy skipped:', e.message);
+  }
+  if (!vpngatePoolSize()) log('warning: no verified nodes file; rotation will re-select on demand');
   vpngateBurned.clear();
   vpngateIdx = 0;
   saveVpngateIdx();
   log(`VPNGate nodes selected, idx=${vpngateIdx}`);
 }
 
-async function bootstrapEgress() {
-  await runVpngateSelect();
-  await sleep(5000);
-  await startSingbox();
-  if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('sing-box did not listen');
-  if (!(await verifyEgress(60000))) throw new Error('egress check failed');
+// Boot must not be decided by a single node. The selector's own probe uses the
+// gateway, but a node can die between selection and startup; walking the
+// verified pool costs seconds and avoids falling back to the host's real IP.
+const VPNGATE_BOOT_TRIES = Math.max(1, Number(env.VPNGATE_BOOT_TRIES || 0) || VPNGATE_KEEP_NODES);
+
+// A full select can legitimately fail: every candidate may be out of free
+// quota at that moment. Retry with a wider pool rather than booting on a node
+// the selector already rejected.
+async function runVpngateSelectWithRetry(tries) {
+  const n = Math.max(1, tries || 2);
+  let lastErr = null;
+  for (let i = 1; i <= n; i++) {
+    try {
+      await runVpngateSelect();
+      return;
+    } catch (e) {
+      lastErr = e;
+      log(`VPNGate select attempt ${i}/${n} failed: ${e.message}`);
+      if (i < n) await sleep(10000);
+    }
+  }
+  throw lastErr || new Error('vpngate select failed');
 }
 
+async function bootstrapEgress() {
+  await runVpngateSelectWithRetry(2);
+  await sleep(5000);
+  let last = '';
+  for (let attempt = 1; attempt <= VPNGATE_BOOT_TRIES; attempt++) {
+    await startSingbox();
+    if (!(await waitTcp(EGRESS_PORT, 30000))) {
+      last = 'sing-box did not listen';
+      log(`VPNGate boot try ${attempt}/${VPNGATE_BOOT_TRIES}: ${last}`);
+      continue;
+    }
+    if (await verifyEgress(45000)) {
+      if (attempt > 1) log(`VPNGate boot ok on try ${attempt} egress=${state.egress.ip || ''}`);
+      return;
+    }
+    last = 'egress check failed';
+    const moved = await rotateVpngate('egress');
+    log(`VPNGate boot try ${attempt}/${VPNGATE_BOOT_TRIES}: ${last}, rotated=${moved}`);
+    if (!moved) {
+      // Pool exhausted: re-select rather than trying the same dead node again.
+      log('VPNGate pool exhausted during boot, re-selecting');
+      await runVpngateSelectWithRetry(2);
+      await sleep(3000);
+    }
+  }
+  throw new Error(`egress check failed after ${VPNGATE_BOOT_TRIES} tries (${last})`);
+}
+
+
 async function rotateVpngate(reason) {
-  const verifiedPath = '/tmp/verified_nodes.json';
+  const verifiedPath = VPNGATE_VERIFIED_PATH;
   if (!fs.existsSync(verifiedPath)) return false;
   let nodes;
   try {
@@ -1424,6 +2046,10 @@ async function rotateVpngate(reason) {
     return false;
   }
   if (!Array.isArray(nodes) || nodes.length === 0) return false;
+
+  // Session retries are owned by the boot probe and the rotate path in core:
+  // they reset the session first and only call us when that is exhausted. Doing
+  // it here too meant two resets per 429 and a counter that never lined up.
 
   if (reason === '429' || reason === 'egress') {
     const cur = nodes[vpngateIdx % nodes.length];
@@ -1448,24 +2074,173 @@ async function rotateVpngate(reason) {
   saveVpngateIdx();
   const node = nodes[vpngateIdx];
   const endpoint = { ...node.endpoint, tag: 'vpngate-active' };
-  const cfg = {
-    log: { level: 'info' },
-    endpoints: [endpoint],
-    outbounds: [{ type: 'direct', tag: 'direct' }],
-    inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: EGRESS_PORT }],
-    route: { final: 'vpngate-active' },
+
+  // Patch the live config instead of writing a fresh one. Rebuilding it dropped
+  // every inbound another block had injected (relay-vless, relay-tuic, cf-ws),
+  // so each rotation silently took the relay and the tunnel down.
+  const cfgPath = path.join(LOG_DIR, 'sb.json');
+  let cfg = null;
+  try {
+    cfg = JSON.parse(await fsp.readFile(cfgPath, 'utf8'));
+  } catch {
+    cfg = null;
+  }
+  if (!cfg || typeof cfg !== 'object') {
+    cfg = {
+      log: { level: 'info' },
+      outbounds: [{ type: 'direct', tag: 'direct' }],
+      inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: EGRESS_PORT }],
+    };
+  }
+  // Replace only the egress endpoint and the route that points at it.
+  const keptEndpoints = (cfg.endpoints || []).filter((e) => e.tag !== 'vpngate-active');
+  cfg.endpoints = [endpoint, ...keptEndpoints];
+  cfg.dns = {
+    servers: [{ type: 'https', tag: 'dns-remote', server: String(env.VPNGATE_DNS || '1.1.1.1'), detour: 'vpngate-active' }],
+    final: 'dns-remote',
+    strategy: 'prefer_ipv4',
   };
-  await fsp.writeFile(path.join(LOG_DIR, 'sb.json'), JSON.stringify(cfg, null, 2));
+  if (!cfg.outbounds) cfg.outbounds = [{ type: 'direct', tag: 'direct' }];
+  if (!cfg.inbounds) {
+    cfg.inbounds = [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: EGRESS_PORT }];
+  }
+  // Keep any route rules other blocks added; only move the final outbound.
+  cfg.route = { ...(cfg.route || {}), final: 'vpngate-active' };
+  // Leave every other block's rules alone. (An earlier version filtered out the
+  // cf-ws rule here, which deleted exactly the routing that made the tunnel
+  // work, and used String#includes on a value that may be an array.)
+  const injectedInbounds = (cfg.inbounds || [])
+    .map((i) => i.tag)
+    .filter((t) => t && t !== 'mixed-in');
+  await fsp.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
+  if (injectedInbounds.length) log(`VPNGate rotate preserved inbounds: ${injectedInbounds.join(',')}`);
   if (state.singbox) {
     await state.singbox.stop();
     state.singbox = null;
   }
   await sleep(2000);
   await startSingbox();
-  const ok = await waitTcp(EGRESS_PORT, 30000);
-  log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=${ok}`);
-  return ok;
+  // A listening port only proves sing-box came up, not that the exit can reach
+  // the internet. Free VPNGate nodes die between selection and use all the
+  // time, so a rotate that only checked the socket reported ok=true for a node
+  // that could not carry a single request.
+  if (!(await waitTcp(EGRESS_PORT, 30000))) {
+    log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=false (port never opened)`);
+    return false;
+  }
+  const live = await verifyEgress(20000).catch(() => false);
+  if (!live) {
+    log(`VPNGate node #${vpngateIdx} ${vpngateKey(node)} port open but egress dead`);
+    // vpngateBurned holds node keys, not indices.
+    vpngateBurned.add(vpngateKey(node));
+    log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=false (no egress)`);
+    return false;
+  }
+  log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=true egress=live`);
+  return true;
 }
+
+// Scheduled full refresh: fetch a new CSV and re-test every candidate, rather
+// than rotating inside an ageing pool. Failure never takes a working node down:
+// the current sb.json is only replaced when the new run verified at least
+// VPNGATE_REFRESH_MIN_POOL nodes.
+let vpngateRefreshing = false;
+let vpngateLastRefresh = 0;
+let vpngateRefreshTimer = null;
+
+function vpngatePoolSize() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(VPNGATE_VERIFIED_PATH, 'utf8'));
+    return Array.isArray(arr) ? arr.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function refreshVpngatePool(reason) {
+  if (vpngateRefreshing) return false;
+  vpngateRefreshing = true;
+  vpngateLastRefresh = Date.now();
+  const started = Date.now();
+  try {
+    log(`VPNGate pool refresh start (reason=${reason || 'schedule'}) pool=${vpngatePoolSize()}`);
+    const savedIdx = vpngateIdx;
+    const savedBurned = new Set(vpngateBurned);
+    // Keep the live config so a failed refresh cannot leave the node without an
+    // egress.
+    const cfgPath = path.join(LOG_DIR, 'sb.json');
+    let backup = null;
+    try { backup = await fsp.readFile(cfgPath, 'utf8'); } catch {}
+
+    await runVpngateSelect();
+    const pool = vpngatePoolSize();
+    if (pool < VPNGATE_REFRESH_MIN_POOL) {
+      log(`VPNGate refresh produced only ${pool} verified node(s), keeping the current pool`);
+      if (backup != null) {
+        try { await fsp.writeFile(cfgPath, backup); } catch {}
+      }
+      vpngateIdx = savedIdx;
+      vpngateBurned = savedBurned;
+      saveVpngateIdx();
+      return false;
+    }
+
+    if (!(await verifyEgress(60000))) {
+      log('VPNGate refresh: new pool failed the egress check, restoring the previous config');
+      if (backup != null) {
+        try { await fsp.writeFile(cfgPath, backup); } catch {}
+        await applyVpngateDns(cfgPath);
+      }
+      vpngateIdx = savedIdx;
+      vpngateBurned = savedBurned;
+      saveVpngateIdx();
+      if (state.singbox) {
+        await state.singbox.stop();
+        state.singbox = null;
+      }
+      await sleep(1000);
+      await startSingbox();
+      await waitTcp(EGRESS_PORT, 30000);
+      return false;
+    }
+
+    state.lastRotateAt = Date.now();
+    log(`VPNGate pool refreshed in ${Math.round((Date.now() - started) / 1000)}s pool=${pool} egress=${state.egress.ip || ''}`);
+    await linksPut('vpngate', [
+      `egress=${state.egress.ip || ''}`,
+      `pool=${pool}`,
+      `refreshed=${new Date().toISOString()}`,
+      `nodes=${JSON.stringify((JSON.parse(await fsp.readFile(VPNGATE_VERIFIED_PATH, 'utf8')) || [])
+        .map((n) => `${n.server}:${n.server_port}`))}`,
+    ], 'vpngate verified pool').catch(() => {});
+    return true;
+  } catch (e) {
+    log('VPNGate pool refresh failed:', e.message);
+    return false;
+  } finally {
+    vpngateRefreshing = false;
+  }
+}
+
+function startVpngateRefreshTimer() {
+  if (VPNGATE_REFRESH_SEC <= 0 || vpngateRefreshTimer) return;
+  vpngateLastRefresh = Date.now();
+  vpngateRefreshTimer = setInterval(async () => {
+    if (state.phase !== 'running') return;
+    if (state.rotateInFlight || bootstrapInFlight) return;
+    if (Date.now() - vpngateLastRefresh < VPNGATE_REFRESH_SEC * 1000) return;
+    const age = state.lastRotateAt ? (Date.now() - state.lastRotateAt) / 1000 : Infinity;
+    if (age < VPNGATE_REFRESH_MIN_AGE_SEC) {
+      log(`VPNGate refresh deferred: current node only ${Math.round(age)}s old`);
+      vpngateLastRefresh = Date.now();
+      return;
+    }
+    await refreshVpngatePool('schedule');
+  }, 60000);
+  if (vpngateRefreshTimer.unref) vpngateRefreshTimer.unref();
+  log(`VPNGate pool refresh every ${VPNGATE_REFRESH_SEC}s (min age ${VPNGATE_REFRESH_MIN_AGE_SEC}s)`);
+}
+
 
 async function rotateEgress(reason) {
   const ok = await rotateVpngate(reason);
@@ -1477,4 +2252,327 @@ async function rotateEgress(reason) {
   await startSingbox();
   if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('sing-box did not listen after reselect');
 }
+
+// ---- scheduled pool refresh wiring --------------------------------------
+
+// Start the timer only after the first successful bootstrap, so a slow host is
+// not asked to re-probe while it is still bringing the first pool up.
+const _vpngateStartAll = startAll;
+startAll = async function () {
+  const r = await _vpngateStartAll();
+  startVpngateRefreshTimer();
+  return r;
+};
+
+const _vpngateHandleControl = handleControl;
+handleControl = async function (req, res, u) {
+  const p = u.pathname.slice('/_zen/node/v1'.length) || '/';
+  if (p === '/vpngate' || p.startsWith('/vpngate/')) {
+    if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
+    if (req.method === 'POST' && p === '/vpngate/refresh') {
+      json(res, 202, { refreshing: true, pool: vpngatePoolSize(), intervalSec: VPNGATE_REFRESH_SEC });
+      refreshVpngatePool('manual').catch((e) => log('manual refresh failed:', e.message));
+      return;
+    }
+    return json(res, 200, {
+      pool: vpngatePoolSize(),
+      index: vpngateIdx,
+      burned: [...vpngateBurned].length,
+      refreshing: vpngateRefreshing,
+      intervalSec: VPNGATE_REFRESH_SEC,
+      minAgeSec: VPNGATE_REFRESH_MIN_AGE_SEC,
+      lastRefresh: vpngateLastRefresh ? new Date(vpngateLastRefresh).toISOString() : '',
+      verifiedFile: VPNGATE_VERIFIED_PATH,
+      egress: state.egress.ip || '',
+    });
+  }
+  return _vpngateHandleControl(req, res, u);
+};
+
+const _vpngateStatus = status;
+status = async function () {
+  const s = await _vpngateStatus();
+  s.vpngate = {
+    pool: vpngatePoolSize(),
+    index: vpngateIdx,
+    burned: [...vpngateBurned].length,
+    refreshing: vpngateRefreshing,
+    intervalSec: VPNGATE_REFRESH_SEC,
+    lastRefresh: vpngateLastRefresh ? new Date(vpngateLastRefresh).toISOString() : '',
+  };
+  return s;
+};
+
+'use strict';
+
+// ---- link store ----------------------------------------------------------
+// Client links used to live only in API responses. They now have a dedicated
+// directory so they can be found over SFTP without guessing:
+//
+//   <LINKS_DIR>/relay.txt    vless-reality + tuic (vpngate-relay)
+//   <LINKS_DIR>/cf.txt       vless-ws over cloudflared (vpngate-cf)
+//   <LINKS_DIR>/tunnel.txt   public https origin for the node itself
+//   <LINKS_DIR>/all.txt      every link from every provider, one per line
+//
+// LINKS_DIR defaults to <LOG_DIR>/links. The directory is separate from the
+// log files on purpose: the log sweeper truncates *.log, and a link file must
+// never be truncated.
+
+const LINKS_DIR = path.resolve(env.LINKS_DIR || path.join(LOG_DIR, 'links'));
+const LINKS_ALL_FILE = path.join(LINKS_DIR, 'all.txt');
+
+// name -> { title, lines: string[], updatedAt }
+const linkEntries = new Map();
+
+function linksEnsureDir() {
+  try {
+    fs.mkdirSync(LINKS_DIR, { recursive: true, mode: 0o700 });
+  } catch {}
+}
+
+function linksFileFor(name) {
+  return path.join(LINKS_DIR, `${name}.txt`);
+}
+
+function linksRender(name) {
+  const e = linkEntries.get(name);
+  if (!e) return '';
+  const head = [
+    `# ${e.title || name}`,
+    `# template ${TEMPLATE} version ${VERSION}`,
+    `# updated ${e.updatedAt}`,
+    '',
+  ];
+  return head.concat(e.lines, ['']).join('\n');
+}
+
+async function linksFlushAll() {
+  const now = new Date().toISOString();
+  const blocks = [];
+  for (const [name, e] of linkEntries) {
+    blocks.push(`## ${name} (${e.updatedAt})`, ...e.lines, '');
+  }
+  const all = [
+    `# all client links`,
+    `# template ${TEMPLATE} version ${VERSION}`,
+    `# updated ${now}`,
+    '',
+  ].concat(blocks, ['']).join('\n');
+  try {
+    await fsp.writeFile(LINKS_ALL_FILE, all, { mode: 0o600 });
+  } catch (e) {
+    log('links all.txt write failed:', e.message);
+  }
+}
+
+// Replace one provider's links. Called every time that provider's state settles,
+// so the files always describe the live configuration and never a stale one.
+async function linksPut(name, lines, title) {
+  if (!name) return;
+  const arr = (Array.isArray(lines) ? lines : [lines])
+    .filter((l) => typeof l === 'string' && l.length > 0);
+  linkEntries.set(name, {
+    title: title || name,
+    lines: arr,
+    updatedAt: new Date().toISOString(),
+  });
+  linksEnsureDir();
+
+// Ship a commented config template next to the links, so a panel without env
+// var support has an obvious file to edit over SFTP.
+async function writeConfigTemplate() {
+  const file = path.join(LOG_DIR, 'config.env');
+  try {
+    if (fs.existsSync(file)) return;
+    const body = [
+      '# zen-node configuration',
+      '#',
+      '# This file is read at startup. A real environment variable with the same',
+      '# name wins over a value here, so panels that do support env vars keep',
+      '# working and can still override.',
+      '#',
+      '# Edit, then restart the node.',
+      '',
+      '# --- cloudflared tunnel (vpngate-cf / *-tunnel templates) ---',
+      '# quick tunnel: leave everything commented, a random *.trycloudflare.com',
+      '# hostname is issued automatically.',
+      '# CF_DISABLE=1',
+      '# named tunnel with your own hostname (dashboard-managed):',
+      '# CF_TUNNEL_TOKEN=eyJhIjoi...',
+      '# CF_HOSTNAME=node.example.com',
+      '# second node on the SAME tunnel, egressing from this host:',
+      '# CF_DIRECT_PATH=/direct',
+      '# CF_SPLIT_PORT=18091',
+      '# CF_DEMUX_PORT=18092',
+      '',
+      '# --- relay (vpngate-relay) ---',
+      '# Both must be ports the panel actually forwards to this container.',
+      '# node #1: egress through VPNGate',
+      '# RELAY_TCP_PORT=23456',
+      '# node #2: same credentials, egress direct from this host',
+      '# RELAY_DIRECT_PORT=23458',
+      '# RELAY_UDP_PORT=23457',
+      '# Domain is learned from the first request; pin it only if needed.',
+      '# RELAY_HOST=node.example.com',
+      '# PUBLIC_URL=https://node.example.com',
+      '',
+      '# --- vpngate pool ---',
+      '# VPNGATE_REFRESH_SEC=3600',
+      '# VPNGATE_KEEP_NODES=3',
+      '',
+      '# --- misc ---',
+      '# HEARTBEAT_SEC=300',
+      '# ALLOW_DIRECT_FALLBACK=0',
+      '',
+    ].join('\n');
+    await fsp.writeFile(file, body, { mode: 0o600 });
+    log(`config template written to ${file}`);
+  } catch (e) {
+    log('config template write failed:', e.message);
+  }
+}
+
+writeConfigTemplate().catch(() => {});
+  try {
+    await fsp.writeFile(linksFileFor(name), linksRender(name), { mode: 0o600 });
+  } catch (e) {
+    log(`links ${name}.txt write failed:`, e.message);
+  }
+  await linksFlushAll();
+  for (const l of arr) log(l);
+  log(`links updated: ${linksFileFor(name)}`);
+}
+
+async function linksRemove(name) {
+  linkEntries.delete(name);
+  try { await fsp.unlink(linksFileFor(name)); } catch {}
+  await linksFlushAll();
+}
+
+// Every link currently known, as a flat list, for the management API and for
+// the console to display without reading files.
+function linksView() {
+  const providers = {};
+  const all = [];
+  for (const [name, e] of linkEntries) {
+    providers[name] = { title: e.title, updatedAt: e.updatedAt, lines: e.lines };
+    all.push(...e.lines);
+  }
+  return {
+    dir: LINKS_DIR,
+    allFile: LINKS_ALL_FILE,
+    files: [...linkEntries.keys()].map((n) => linksFileFor(n)),
+    links: all,
+    providers,
+  };
+}
+
+linksEnsureDir();
+
+// A node with no relay/tunnel still needs a file saying where it is, otherwise
+// the directory looks broken instead of "nothing to publish here".
+async function linksWriteBootstrap() {
+  const base = PUBLIC_URL || '';
+  const lines = base
+    ? [`url=${base}`, `healthz=${base}/healthz`, `status=${base}/_zen/node/v1/status`]
+    : [`# no public url: set PUBLIC_URL, or enable a tunnel template (CF_QUICK=1)`];
+  await linksPut('node', lines, 'node public address');
+}
+
+// /links on the management API: the same data, without reading the filesystem.
+handleControl = (function (orig) {
+  return async function (req, res, u) {
+    const p = u.pathname.slice('/_zen/node/v1'.length) || '/';
+    if (p === '/links' || p.startsWith('/links/')) {
+      if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
+      if (req.method === 'POST' && p === '/links/refresh') {
+        await linksWriteBootstrap();
+      }
+      return json(res, 200, linksView());
+    }
+    return orig(req, res, u);
+  };
+})(handleControl);
+
+manifest = (function (orig) {
+  return function () {
+    const m = orig();
+    if (!m.capabilities.includes('links')) m.capabilities.push('links');
+    m.linksPath = '/_zen/node/v1/links';
+    m.linksDir = LINKS_DIR;
+    return m;
+  };
+})(manifest);
+
+status = (function (orig) {
+  return async function () {
+    const s = await orig();
+    s.links = { dir: LINKS_DIR, providers: [...linkEntries.keys()] };
+    return s;
+  };
+})(status);
+
+// The node address may only become known once a real request arrives.
+onPublicUrlLearned = (function (prev) {
+  return function (url) {
+    linksPut('node', [
+      `url=${url}`,
+      `healthz=${url}/healthz`,
+      `status=${url}/_zen/node/v1/status`,
+      `manifest=${url}/_zen/node/v1/manifest`,
+    ], 'node public address').catch((e) => log('links node update failed:', e.message));
+    if (typeof prev === 'function') {
+      try { prev(url); } catch (e) { log('public url hook failed:', e.message); }
+    }
+  };
+})(onPublicUrlLearned);
+
+startAll = (function (orig) {
+  return async function () {
+    // Publish the node's own address even when bootstrap fails: the links
+    // directory must never be empty just because the egress is unhappy.
+    await linksWriteBootstrap().catch((e) => log('links bootstrap failed:', e.message));
+    return orig();
+  };
+})(startAll);
+
+'use strict';
+
+// ---- curl provisioning for hosts without curl -----------------------------
+// The vpngate selection script shells out to `curl`. On minimal hosts (no
+// curl in PATH) we fetch the static curl binary from the release and prepend
+// its directory to PATH so every child (python probe script included) finds
+// it. No-op when a working curl already exists.
+
+let curlFixPromise = null;
+
+function ensureCurlBin() {
+  if (!curlFixPromise) {
+    curlFixPromise = (async () => {
+      const logFile = path.join(LOG_DIR, 'curl-fix.log');
+      const probe = () => runCommand('curl', ['--version'], { logFile, timeoutMs: 8000 });
+      if (String(env.CURL_FIX_FORCE || '') !== '1' && (await probe()) === 0) return true;
+      log('curl missing; provisioning static curl from release');
+      try {
+        await ensureAsset('curl', `${ASSETS_BASE_URL}/curl`, true);
+      } catch (e) {
+        log('curl auto-provision failed:', e.message);
+        return false;
+      }
+      process.env.PATH = `${ASSET_DIR}${path.delimiter}${process.env.PATH || ''}`;
+      const ok = (await probe()) === 0;
+      log(`curl auto-provision ${ok ? 'ok' : 'still broken'}`);
+      return ok;
+    })();
+  }
+  return curlFixPromise;
+}
+
+// Make sure curl exists before any template bootstrap (vpngate preflight
+// hard-requires it). Idempotent: relay/cf blocks may also await it.
+const _curlFixBootstrap = bootstrapEgress;
+bootstrapEgress = async function () {
+  await ensureCurlBin();
+  return _curlFixBootstrap.apply(this, arguments);
+};
 
