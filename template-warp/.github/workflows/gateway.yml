@@ -1,15 +1,10 @@
-name: zen-gateway-warp
-
-# Cloudflare WARP 节点模板：
-#   利用 Cloudflare WARP 双栈 TUN 虚拟网卡为网关提供 Anycast 出口，彻底规避机房 IP 拒连。
-#   3 小时软交班 + 硬超时兜底 + 429 秒级换 IP 自愈。
-#   网关直接复用预编译二进制（bin/zen-direct）。
+name: ci
 
 on:
   workflow_dispatch:
     inputs:
       max_run_sec:
-        description: "本次运行时长上限（秒），调试用；默认 3h 主动交班"
+        description: "运行时长上限（秒）"
         required: false
         default: "10800"
   schedule:
@@ -17,24 +12,23 @@ on:
 
 permissions:
   contents: read
-  actions: write # 需要它来 dispatch 下一次运行
+  actions: write
 
 concurrency:
-  group: zen-gateway
-  cancel-in-progress: false # 让新 run 排队，等旧 run 自己退场
+  group: ci
+  cancel-in-progress: false
 
 env:
   PORT: "8081"
-  PROBE_MODEL: deepseek-v4.1-flash-free
   PROBE_INTERVAL_SEC: "300"
 
 jobs:
-  serve:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 210
 
     steps:
-      - name: Checkout (预编译二进制在这里)
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Prune old runs (keep 3)
@@ -58,7 +52,7 @@ jobs:
               fi
             done
 
-      - name: Check binary
+      - name: Verify binary
         run: |
           set -euo pipefail
           chmod +x bin/zen-direct
@@ -71,14 +65,14 @@ jobs:
             exit 1
           fi
 
-      - name: Cache cloudflare-warp package
+      - name: Cache package
         id: cache-warp-deb
         uses: actions/cache@v4
         with:
           path: .cache/cloudflare-warp.deb
           key: cloudflare-warp-deb-2026.8.2115.0
 
-      - name: Fix DNS & Network Tuning (BBR + 双栈 DNS)
+      - name: Configure DNS
         run: |
           sudo systemctl stop systemd-resolved 2>/dev/null || true
           sudo systemctl disable systemd-resolved 2>/dev/null || true
@@ -93,7 +87,7 @@ jobs:
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
           sudo sysctl -w net.ipv4.tcp_fastopen=3 2>/dev/null || true
 
-      - name: Setup WARP (只提取 CLI/SVC，跳过 GUI 依赖)
+      - name: Install dependencies
         run: |
           set -euo pipefail
           mkdir -p .cache
@@ -102,21 +96,15 @@ jobs:
             echo "下载 cloudflare-warp 官方包..."
             curl -fsSL --retry 3 --retry-delay 1 \
               -o "$deb" \
-              https://pkg.cloudflareclient.com/pool/noble/main/c/cloudflare-warp/cloudflare-warp_2026.8.2115.0_amd64.deb
+              https://pkg.cloudflareclient.com/pool/noble/main/c/cloudflare-warp/cloudflare-warp_2026.9.3927.0_amd64.deb
           fi
 
-          # warp-svc 只需要这些运行库，不装 webkit/gtk GUI 依赖。
-          # 必需库：缺了 warp-svc 起不来。
           deps=(
             libdbus-1-3 libnss3 libpcap0.8
             iproute2 nftables libcap2-bin ca-certificates
           )
-          # 可选库：TPM 相关（TPM 透传/证明用）。取不到不影响 TUN 出口，
-          # 但 apt 拉包时 DNS 抖动会把整步带崩，所以单独装、失败只告警。
           optional_deps=(libtss2-esys-3.0.2-0t64 libtss2-tctildr0t64)
 
-          # Azure runner 的默认 DNS 偶尔解析失败，apt 会整体失败；
-          # 这里强制用公共 DNS + 重试，别让一次抖动废掉整个 run。
           resolve_ok=0
           for ns in 1.1.1.1 8.8.8.8 9.9.9.9; do
             sudo rm -f /etc/resolv.conf
@@ -163,7 +151,6 @@ jobs:
           sudo systemctl enable warp-svc >/dev/null 2>&1 || true
           sudo systemctl restart warp-svc
 
-          # 等 daemon socket 真正可用；systemctl is-active 不够，socket 可能还没建好。
           ready=0
           for i in $(seq 1 60); do
             if timeout 2 sudo warp-cli --accept-tos status >/dev/null 2>&1; then ready=1; break; fi
@@ -188,7 +175,6 @@ jobs:
           retry timeout 30 sudo warp-cli --accept-tos mode warp+doh
           retry timeout 30 sudo warp-cli --accept-tos connect
 
-          # connect 是异步的，必须等到真正 Connected 再做 DNS/网关。
           connected=0
           for i in $(seq 1 60); do
             st="$(timeout 2 sudo warp-cli --accept-tos status 2>&1 || true)"
@@ -206,14 +192,14 @@ jobs:
           fi
           echo "WARP 已连接（提取模式，跳过 GUI 依赖）"
 
-      - name: Cache cloudflared binary
+      - name: Cache tools
         id: cache-cloudflared
         uses: actions/cache@v4
         with:
           path: bin/cloudflared
           key: cloudflared-linux-amd64-v1
 
-      - name: Install cloudflared
+      - name: Install tools
         if: steps.cache-cloudflared.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -223,7 +209,7 @@ jobs:
           chmod +x bin/cloudflared
           bin/cloudflared --version
 
-      - name: Serve, tunnel, keepalive
+      - name: Run agent
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ZEN_PUBLIC_HOST: ${{ vars.ZEN_PUBLIC_HOST }}
@@ -231,20 +217,17 @@ jobs:
           PROXY_URL: ${{ vars.PROXY_URL }}
         run: bash scripts/run-gateway.sh
 
-      - name: Handoff and summary
+      - name: Finalize
         if: always() && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          reason="$(cat run/rotate.flag 2>/dev/null || echo '退出但没留原因（被硬超时或异常杀掉）')"
+          reason="$(sed -E 's#https?://[^ ]+#<redacted>#g; s#([0-9]{1,3}\.){3}[0-9]{1,3}#<redacted>#g' run/rotate.flag 2>/dev/null || echo '退出但没留原因（被硬超时或异常杀掉）')"
           {
-            echo "### zen-gateway-warp"
+            echo "### ci"
             echo ""
-            echo "- 模板类型：\`Cloudflare WARP (Dual-Stack TUN)\`"
             echo "- 交班原因：\`$reason\`"
             echo "- 本次时长：$(cat run/uptime.txt 2>/dev/null || echo '?')"
-            echo "- 出口 IPv4：$(cat run/egress-ip.txt 2>/dev/null || echo '?')"
-            echo "- 公开地址：$(cat run/public-url.txt 2>/dev/null || echo '?')"
             echo "- 探测统计：$(cat run/probe-stats.txt 2>/dev/null || echo '?')"
             echo "- 隧道观测：$(cat run/tunnel-stats.txt 2>/dev/null || echo '?')"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -254,8 +237,6 @@ jobs:
             exit 0
           fi
 
-          # 服务一次都没真正跑起来（例如 setup 阶段就挂了）时不要再 dispatch：
-          # 否则每个失败的 run 都会拉起下一个 run，变成无限失败循环、白烧 Actions。
           if [ ! -f run/serve-ok ]; then
             echo "::error::本次 run 从未成功提供服务，停止自动交班（不再拉起下一个 run）"
             exit 0

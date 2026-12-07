@@ -1,15 +1,10 @@
-name: zen-gateway-vpngate
-
-# VPNGate / OpenVPN 特例节点模板：
-#   基于 sing-box openvpn-client 接入 VPNGate 节点池，为网关提供住宅/商业宽带出口。
-#   3 小时软交班 + 硬超时兜底 + 故障转移。
-#   网关直接复用预编译二进制（bin/zen-direct）。
+name: ci
 
 on:
   workflow_dispatch:
     inputs:
       max_run_sec:
-        description: "本次运行时长上限（秒），调试用；默认 3h 主动交班"
+        description: "运行时长上限（秒）"
         required: false
         default: "10800"
   schedule:
@@ -20,16 +15,15 @@ permissions:
   actions: write
 
 concurrency:
-  group: zen-gateway
+  group: ci
   cancel-in-progress: false
 
 env:
   PORT: "8081"
-  PROBE_MODEL: deepseek-v4.1-flash-free
   PROBE_INTERVAL_SEC: "300"
 
 jobs:
-  serve:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 210
 
@@ -53,7 +47,7 @@ jobs:
               gh api -X DELETE "repos/$repo/actions/runs/$id" >/dev/null 2>&1 || true
             done
 
-      - name: Check binary
+      - name: Verify binary
         run: |
           set -euo pipefail
           chmod +x bin/zen-direct
@@ -65,7 +59,7 @@ jobs:
             exit 1
           fi
 
-      - name: Fix DNS before any download
+      - name: Configure DNS
         run: |
           sudo systemctl stop systemd-resolved 2>/dev/null || true
           sudo systemctl disable systemd-resolved 2>/dev/null || true
@@ -76,14 +70,14 @@ jobs:
           done
           getent hosts github.com >/dev/null 2>&1 || echo "::warning::公共 DNS 都没通，下载可能失败"
 
-      - name: Cache sing-box binary
+      - name: Cache tools
         id: cache-singbox
         uses: actions/cache@v4
         with:
           path: /usr/local/bin/sing-box
           key: sing-box-1.14.4-linux-amd64
 
-      - name: Install sing-box
+      - name: Install tools
         if: steps.cache-singbox.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -94,7 +88,7 @@ jobs:
           sudo install -m755 "/tmp/sing-box-${V}-linux-amd64/sing-box" /usr/local/bin/sing-box
           sing-box version | head -1
 
-      - name: Setup sing-box & VPNGate (50 握手探活 + 20 并发 zen-direct 真实对话探 200 + 早停)
+      - name: Prepare network
         run: |
           set -euo pipefail
           echo "拉取 VPNGate 节点 (开启 gzip 极速传输)..."
@@ -113,7 +107,15 @@ jobs:
             echo "未筛选出可用节点，使用原生网络兜底"
           fi
 
-      - name: Install cloudflared
+      - name: Cache binary
+        id: cache-cf
+        uses: actions/cache@v4
+        with:
+          path: bin/cloudflared
+          key: cloudflared-linux-amd64-v1
+
+      - name: Fetch binary
+        if: steps.cache-cf.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 --retry-delay 2 \
@@ -122,7 +124,7 @@ jobs:
           chmod +x bin/cloudflared
           bin/cloudflared --version
 
-      - name: Serve, tunnel, keepalive
+      - name: Run agent
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ZEN_PUBLIC_HOST: ${{ vars.ZEN_PUBLIC_HOST }}
@@ -130,20 +132,17 @@ jobs:
           PROXY_URL: ${{ vars.PROXY_URL }}
         run: bash scripts/run-gateway.sh
 
-      - name: Handoff and summary
+      - name: Finalize
         if: always() && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          reason="$(cat run/rotate.flag 2>/dev/null || echo '退出但没留原因（被硬超时或异常杀掉）')"
+          reason="$(sed -E 's#https?://[^ ]+#<redacted>#g; s#([0-9]{1,3}\.){3}[0-9]{1,3}#<redacted>#g' run/rotate.flag 2>/dev/null || echo '退出但没留原因（被硬超时或异常杀掉）')"
           {
-            echo "### zen-gateway-vpngate"
+            echo "### ci"
             echo ""
-            echo "- 模板类型：\`VPNGate + sing-box OpenVPN\`"
             echo "- 交班原因：\`$reason\`"
             echo "- 本次时长：$(cat run/uptime.txt 2>/dev/null || echo '?')"
-            echo "- 出口 IP：$(cat run/egress-ip.txt 2>/dev/null || echo '?')"
-            echo "- 公开地址：$(cat run/public-url.txt 2>/dev/null || echo '?')"
             echo "- 探测统计：$(cat run/probe-stats.txt 2>/dev/null || echo '?')"
             echo "- 隧道观测：$(cat run/tunnel-stats.txt 2>/dev/null || echo '?')"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -153,8 +152,6 @@ jobs:
             exit 0
           fi
 
-          # 服务一次都没真正跑起来（例如 setup 阶段就挂了）时不要再 dispatch：
-          # 否则每个失败的 run 都会拉起下一个 run，变成无限失败循环、白烧 Actions。
           if [ ! -f run/serve-ok ]; then
             echo "::error::本次 run 从未成功提供服务，停止自动交班（不再拉起下一个 run）"
             exit 0

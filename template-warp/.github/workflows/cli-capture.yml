@@ -46,7 +46,7 @@ jobs:
           if [ "${{ steps.cache-warp-deb.outputs.cache-hit }}" != 'true' ] || [ ! -s /tmp/cloudflare-warp.deb ]; then
             curl -fsSL --retry 3 --retry-delay 1 \
               -o /tmp/cloudflare-warp.deb \
-              https://pkg.cloudflareclient.com/pool/noble/main/c/cloudflare-warp/cloudflare-warp_2026.8.2115.0_amd64.deb
+              https://pkg.cloudflareclient.com/pool/noble/main/c/cloudflare-warp/cloudflare-warp_2026.9.3927.0_amd64.deb
           fi
           sudo apt-get -o Acquire::Retries=3 update -y >/dev/null 2>&1 || true
           if ! sudo dpkg -i /tmp/cloudflare-warp.deb >/dev/null 2>&1; then
