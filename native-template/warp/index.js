@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp
- * Version:  2026.12.02.1
+ * Version:  2026.12.08.1
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -26,6 +26,7 @@
  *   POST /_zen/node/v1/stop
  *   POST /_zen/node/v1/restart
  *   POST /_zen/node/v1/rotate
+ *   POST /_zen/node/v1/reload      re-check the release and swap changed binaries
  *   POST /_zen/node/v1/apply
  *   POST /_zen/node/v1/update      self-update from base64 or https URL
  *   POST /_zen/node/v1/rollback    restore index.js.bak
@@ -49,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp';
-const VERSION = '2026.12.02.1';
+const VERSION = '2026.12.08.1';
 const DEFAULT_NODE_ID = 'warp-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
@@ -156,6 +157,8 @@ const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null
 // egress is rotated. 429 is a per-session free-quota answer, so rotating first
 // burned a 30-60s pool walk for a condition that a new session clears.
 const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
+// Periodic real-completion probe. 3600 = hourly; 0 disables it.
+const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 3600 : env.PROBE_CHAT_INTERVAL_SEC));
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
@@ -379,8 +382,13 @@ async function fetchText(url, timeoutMs = 30000) {
 }
 
 let checksums = null;
-async function loadChecksums() {
-  if (checksums) return checksums;
+let checksumsAt = 0;
+// The list must expire. A node that runs for days would otherwise keep
+// comparing against the release it saw at startup and never notice a new build,
+// which is why an update needed a full process restart.
+const CHECKSUM_TTL_MS = 5 * 60 * 1000;
+async function loadChecksums(force = false) {
+  if (!force && checksums && (Date.now() - checksumsAt) < CHECKSUM_TTL_MS) return checksums;
   try {
     const text = await fetchText(`${ASSETS_BASE_URL}/sha256sums.txt`, 30000);
     const map = {};
@@ -389,10 +397,13 @@ async function loadChecksums() {
       if (m) map[m[2]] = m[1].toLowerCase();
     }
     checksums = map;
+    checksumsAt = Date.now();
     log(`checksums loaded (${Object.keys(map).length})`);
   } catch (e) {
     log('checksums unavailable:', e.message);
     checksums = {};
+    // Retry later rather than caching the failure forever.
+    checksumsAt = Date.now();
   }
   return checksums;
 }
@@ -405,6 +416,18 @@ function sha256File(file) {
     stream.on('end', () => resolve(hash.digest('hex')));
     stream.on('error', reject);
   });
+}
+
+// Hashing a 92 MB sing-box on every /status would be wasteful; the file only
+// changes when mtime or size changes.
+const shaCache = new Map();
+async function sha256FileCached(file) {
+  const st = fs.statSync(file);
+  const hit = shaCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.sha;
+  const sha = await sha256File(file);
+  shaCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, sha });
+  return sha;
 }
 
 async function downloadToFile(url, dest, want, executable) {
@@ -438,6 +461,15 @@ async function downloadToFile(url, dest, want, executable) {
 
 async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
   const dest = path.join(dir, name);
+  // A binary restored from .bak must not be re-fetched: the release still says
+  // the new build, and comparing again would pull the bad file straight back
+  // and undo the rollback.
+  if (rollbackKeep.has(name) && fs.existsSync(dest)) {
+    if (executable) {
+      try { fs.chmodSync(dest, 0o755); } catch {}
+    }
+    return dest;
+  }
   const sums = await loadChecksums();
   const want = sums[name];
   if (fs.existsSync(dest)) {
@@ -454,6 +486,14 @@ async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
       }
       return dest;
     }
+    // Keep the build that is currently working. If the replacement fails to
+    // start, startAll() can put this back instead of leaving the node broken
+    // until the container is rebuilt.
+    try {
+      fs.copyFileSync(dest, `${dest}.bak`);
+    } catch (e) {
+      log(`backup ${name} failed:`, e.message);
+    }
     log(`asset ${name} checksum mismatch, redownloading`);
   }
   fs.mkdirSync(dir, { recursive: true });
@@ -461,6 +501,51 @@ async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
   const { bytes, sha } = await downloadToFile(url, dest, want, executable);
   log(`asset ${name} ready (${bytes} bytes sha=${sha.slice(0, 12)})`);
   return dest;
+}
+
+// Names restored from .bak in this process; ensureAsset() honours them.
+const rollbackKeep = new Set();
+
+function restoreAssetBackup(name) {
+  // Assets live in ASSET_DIR, the vpngate scripts in SCRIPT_DIR.
+  for (const dir of [ASSET_DIR, SCRIPT_DIR]) {
+    const dest = path.join(dir, name);
+    const bak = `${dest}.bak`;
+    try {
+      if (!fs.existsSync(bak)) continue;
+      fs.rmSync(dest, { force: true });
+      fs.renameSync(bak, dest);
+      fs.chmodSync(dest, 0o755);
+      rollbackKeep.add(name);
+      log(`restored ${name} from .bak after a failed start`);
+      return true;
+    } catch (e) {
+      log(`restore ${name} failed:`, e.message);
+      return false;
+    }
+  }
+  return false;
+}
+
+async function binariesState() {
+  const out = {};
+  for (const name of ['zen-direct', 'sing-box', 'wireproxy', 'wgcf']) {
+    const p = path.join(ASSET_DIR, name);
+    try {
+      if (!fs.existsSync(p)) continue;
+      const st = fs.statSync(p);
+      out[name] = {
+        exists: true,
+        size: st.size,
+        mtime: st.mtime.toISOString(),
+        sha256: await sha256FileCached(p),
+        backup: fs.existsSync(`${p}.bak`),
+      };
+    } catch (e) {
+      out[name] = { exists: false, error: e.message };
+    }
+  }
+  return out;
 }
 
 function findZenDirect() {
@@ -471,11 +556,18 @@ function findZenDirect() {
   return '';
 }
 
-async function ensureZenDirect() {
-  const local = findZenDirect();
-  if (local) {
-    try { fs.chmodSync(local, 0o755); } catch {}
-    return local;
+// A manual reload makes the release the source of truth for the rest of the
+// process. Without this a stale `zen-direct` shipped next to index.js keeps
+// winning the lookup and the reload reports success while the old binary runs.
+let zenDirectReleasePinned = false;
+async function ensureZenDirect(refresh = false) {
+  if (refresh) zenDirectReleasePinned = true;
+  if (!zenDirectReleasePinned) {
+    const local = findZenDirect();
+    if (local) {
+      try { fs.chmodSync(local, 0o755); } catch {}
+      return local;
+    }
   }
   if (env.ZEN_DIRECT_URL) return ensureAsset('zen-direct', env.ZEN_DIRECT_URL, true);
   return ensureAsset('zen-direct', `${ASSETS_BASE_URL}/zen-direct`, true);
@@ -650,6 +742,127 @@ async function probeChat() {
   return httpPostJson(ZEN_PORT, '/v1/chat/completions', body, BOOT_PROBE_TIMEOUT_SEC * 1000);
 }
 
+// A 200 alone proves nothing: the gateway can answer with an error envelope or
+// an empty stream. Only a choices array is evidence of a real completion.
+function probeBodyLooksLikeCompletion(text) {
+  return /"choices"\s*:/.test(String(text || ''));
+}
+
+function probeBodySnippet(text) {
+  return String(text || '').slice(0, 160);
+}
+
+function recordProbe(context, status, ok, extra) {
+  const e = extra || {};
+  state.lastProbeAt = Date.now();
+  state.lastProbe = {
+    at: new Date(state.lastProbeAt).toISOString(),
+    context,
+    status: Number(status) || 0,
+    ok: !!ok,
+    fake: !ok && Number(status) === 200,
+    attempt: Number(e.attempt) || 0,
+    latencyMs: Number(e.latencyMs) || 0,
+    body: probeBodySnippet(e.body),
+  };
+}
+
+let probeInFlight = false;
+// Same recovery ladder as the boot probe, for rotate and periodic checks.
+// Runs at most one probe at a time and never calls rotate(), so the caller can
+// hold state.rotateInFlight while it runs.
+async function probeChatWithRecovery(context) {
+  if (probeInFlight) {
+    log(`probe (${context}) skipped: another probe is in flight`);
+    return false;
+  }
+  probeInFlight = true;
+  // BOOT_PROBE_TRIES=0 disables the boot probe only; an explicit rotate/hourly
+  // probe still gets one attempt instead of recording a false failure.
+  // The hourly probe is a health sample, not a repair job: resetting sessions
+  // and rotating egress every hour is worse than reporting the 429 as-is.
+  const periodic = context === 'periodic';
+  const tries = periodic ? 1 : Math.max(1, BOOT_PROBE_TRIES);
+  try {
+    let sessionResets = 0;
+    let rotations = 0;
+    let attempt = 0;
+    let lastStatus = 0;
+    let lastLatencyMs = 0;
+    let lastBody = '';
+    for (attempt = 1; attempt <= tries; attempt++) {
+      const startedAt = Date.now();
+      let r = null;
+      let err = null;
+      try {
+        r = await probeChat();
+      } catch (e) {
+        err = e;
+      }
+      lastLatencyMs = Date.now() - startedAt;
+      lastStatus = r ? r.status : 0;
+      lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
+      if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
+        recordProbe(context, 200, true, { attempt, latencyMs: lastLatencyMs });
+        log(`probe (${context}) #${attempt}/${tries} -> 200 real completion ${lastLatencyMs}ms`);
+        return true;
+      }
+      if (lastStatus === 200) {
+        log(`probe (${context}) #${attempt}/${tries} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
+      } else {
+        log(`probe (${context}) #${attempt}/${tries} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
+      }
+      if (periodic || attempt >= tries) break;
+      // A 429 is a per-session answer: clear the session first, and only walk
+      // the egress pool once those resets are spent.
+      if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
+        sessionResets++;
+        log(`probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
+        try {
+          await resetGatewaySession();
+        } catch (e) {
+          log('probe session reset failed:', (e && e.message) || String(e));
+        }
+        continue;
+      }
+      // A direct-fallback node has no egress to rotate; restarting the gateway
+      // with proxy=true here would point it at a dead port.
+      if (lastStatus === 429 && EGRESS_MODE === 'auto' && state.egress.state === 'running'
+        && !state.egressFallbackToDirect && rotations < BOOT_PROBE_MAX_ROTATE) {
+        rotations++;
+        log(`probe rotating egress for 429 (${rotations}/${BOOT_PROBE_MAX_ROTATE})`);
+        try {
+          await rotateEgress('probe');
+        } catch (e) {
+          log('probe rotate failed:', (e && e.message) || String(e));
+          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+          continue;
+        }
+        if (state.gateway) await state.gateway.stop();
+        startGateway(true);
+        const health = await waitGatewayHealth(120000);
+        if (!health) {
+          log('probe rotate: gateway health timeout');
+          break;
+        }
+        state.gatewayHealth = health;
+        state.runId = health.run_id || state.runId;
+        state.egressIp = health.egress_ip || state.egress.ip || '';
+        state.up429 = Number((health.stats && health.stats.up429) || 0);
+        state.up429Base = state.up429;
+        state.lastRotateAt = Date.now();
+        continue;
+      }
+      if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+    }
+    recordProbe(context, lastStatus, false, { attempt, latencyMs: lastLatencyMs, body: lastBody });
+    log(`probe (${context}) failed after ${attempt} attempt(s): status=${lastStatus} ${probeBodySnippet(lastBody)}`);
+    return false;
+  } finally {
+    probeInFlight = false;
+  }
+}
+
 // An HTTP proxy needs CONNECT for https targets; sending an absolute
 // https:// URL in a plain GET only ever works for http.
 function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
@@ -769,6 +982,8 @@ const state = {
   up429: 0,
   up429Base: 0,
   lastRotateAt: 0,
+  lastProbe: null,
+  lastProbeAt: 0,
   rotateInFlight: false,
   lastBootstrapAt: 0,
   lastEgressCheck: 0,
@@ -777,6 +992,7 @@ const state = {
 };
 
 let bootstrapInFlight = false;
+let binaryRollbackInFlight = false;
 
 async function startSingbox() {
   const cfg = path.join(LOG_DIR, 'sb.json');
@@ -907,7 +1123,10 @@ async function resetGatewaySession() {
     try { await state.gateway.stop(); } catch {}
     state.gateway = null;
     await sleep(500);
-    startGateway(EGRESS_MODE === 'auto');
+    // Never point the gateway at a proxy that is not serving: a direct-fallback
+    // node has stopped egress, so it must restart direct.
+    const useProxy = EGRESS_MODE === 'auto' && state.egress && state.egress.state === 'running';
+    startGateway(useProxy);
   }
   log(`gateway session reset (${count} dropped)`);
   return count;
@@ -952,32 +1171,93 @@ function startGateway(useProxy) {
   state.startedAtGateway = Date.now();
 }
 
-async function prepareAssets() {
+// Snapshot both directories instead of only zen-direct/sing-box: the templates
+// also fetch wireproxy, wgcf and the vpngate scripts, and those need the same
+// rollback and reporting as the core binaries.
+function dirSnapshot(dir) {
+  const out = new Map();
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (f.endsWith('.bak') || f.includes('.part-')) continue;
+      try {
+        const st = fs.statSync(path.join(dir, f));
+        out.set(f, `${st.mtimeMs}:${st.size}`);
+      } catch {}
+    }
+  } catch {}
+  return out;
+}
+
+function snapshotAssets() {
+  const m = dirSnapshot(ASSET_DIR);
+  for (const [k, v] of dirSnapshot(SCRIPT_DIR)) {
+    if (!m.has(k)) m.set(k, v);
+  }
+  return m;
+}
+
+function diffAssets(before, after) {
+  const changed = [];
+  for (const [name, sig] of after) {
+    if (before.get(name) !== sig) changed.push(name);
+  }
+  return changed;
+}
+
+async function prepareAssets(refresh = false) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
-  ZEN_DIRECT_PATH = await ensureZenDirect();
+  // Dropping the list is how a forced check works; loadChecksums() refetches it.
+  if (refresh) {
+    checksums = null;
+    // A forced reload is only meaningful if the release list could actually be
+    // read. Without it ensureAsset() has no expected hash, keeps the existing
+    // file and the reload would restart the old binary while reporting ok.
+    const sums = await loadChecksums(true);
+    if (!sums['zen-direct']) {
+      throw new Error('release checksums unavailable; cannot verify zen-direct');
+    }
+  }
+
+  const before = snapshotAssets();
+  ZEN_DIRECT_PATH = await ensureZenDirect(refresh);
   if (EGRESS_MODE === 'auto') {
     SINGBOX_PATH = await ensureAsset('sing-box', `${ASSETS_BASE_URL}/sing-box`, true);
     await ensureTemplateAssets();
   }
+  return { changed: diffAssets(before, snapshotAssets()) };
 }
 
-async function startAll() {
+async function startAll(carriedAssetChanges = []) {
   if (bootstrapInFlight) return;
   bootstrapInFlight = true;
+  let assetChanges = Array.isArray(carriedAssetChanges) ? carriedAssetChanges : [];
+  let stage = 'prepare';
   state.lastBootstrapAt = Date.now();
   state.phase = 'starting';
   state.lastError = '';
   try {
+    // Fetch and verify before touching the running gateway. A failed download
+    // must not take a working node down, and replacing a binary under a running
+    // process is safe because the process keeps its own inode.
+    const prepared = await prepareAssets();
+    assetChanges = prepared.changed.length ? prepared.changed : carriedAssetChanges;
+    state.lastBinaryCheck = new Date().toISOString();
+    if (assetChanges.length) {
+      state.lastBinaryUpdate = { at: new Date().toISOString(), changed: assetChanges };
+      log(`binaries updated: ${assetChanges.join(',')}`);
+    }
+    stage = 'stop';
     if (state.gateway) {
       await state.gateway.stop();
       state.gateway = null;
     }
-    await prepareAssets();
     let useProxy = false;
+    stage = 'egress';
     if (EGRESS_MODE === 'auto') {
       try {
         await bootstrapEgress();
+        state.egressFallbackToDirect = false;
         useProxy = true;
       } catch (e) {
         state.lastError = e.message;
@@ -991,7 +1271,9 @@ async function startAll() {
         await stopEgress();
       }
     }
+    stage = 'start';
     startGateway(useProxy);
+    stage = 'health';
     const health = await waitGatewayHealth(120000);
     if (!health) throw new Error('gateway health timeout');
     state.gatewayHealth = health;
@@ -1000,32 +1282,50 @@ async function startAll() {
     state.up429 = Number((health.stats && health.stats.up429) || 0);
     state.up429Base = state.up429;
     state.lastRotateAt = Date.now();
+    stage = 'probe';
     if (useProxy && BOOT_PROBE_TRIES > 0) {
       let bootOk = false;
       let bootFails = 0;
       let bootRotations = 0;
       let sessionResets = 0;
+      let bootAttempt = 0;
+      let lastStatus = 0;
+      let lastLatencyMs = 0;
+      let lastBody = '';
+      let lastFake = false;
       for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
+        bootAttempt = attempt;
+        const startedAt = Date.now();
         let r = null;
+        let err = null;
         try {
           r = await probeChat();
         } catch (e) {
+          err = e;
           log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} error: ${e.message}`);
         }
-        const code = r ? r.status : 0;
-        if (code === 200) {
+        lastLatencyMs = Date.now() - startedAt;
+        lastStatus = r ? r.status : 0;
+        lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
+        lastFake = lastStatus === 200 && !probeBodyLooksLikeCompletion(lastBody);
+        if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
           bootOk = true;
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200`);
+          recordProbe('boot', 200, true, { attempt, latencyMs: lastLatencyMs });
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200 real completion ${lastLatencyMs}ms`);
           break;
         }
         bootFails++;
-        log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${code} ${r ? r.body.slice(0, 160) : ''}`);
+        if (lastStatus === 200) {
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
+        } else {
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
+        }
         if (attempt >= BOOT_PROBE_TRIES) break;
         // A 429 is a per-session free-quota answer, so the first reaction must
         // be a fresh session on the same exit -- not a 30-60s node rotation
         // that lands on an equally exhausted node. Only rotate once the session
         // retries are spent.
-        if (code === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
+        if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
           sessionResets++;
           log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
           try {
@@ -1035,7 +1335,7 @@ async function startAll() {
           }
           continue;
         }
-        const canRotate = code === 429
+        const canRotate = lastStatus === 429
           && bootFails >= BOOT_PROBE_ROTATE_MIN
           && bootRotations < BOOT_PROBE_MAX_ROTATE;
         if (!canRotate) {
@@ -1062,7 +1362,17 @@ async function startAll() {
         state.egressIp = h2.egress_ip || state.egress.ip || '';
         state.lastRotateAt = Date.now();
       }
-      if (!bootOk) throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+      if (!bootOk) {
+        recordProbe('boot', lastStatus, false, { attempt: bootAttempt, latencyMs: lastLatencyMs, body: lastBody });
+        if (!lastFake) {
+          throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+        }
+        // A 200 without a completion is reported in /status.probe, but it is not
+        // proof that the data plane is down: some gateways answer the probe with
+        // an error envelope while real requests still work. Start, and let the
+        // probe stay red instead of keeping the node offline.
+        log('boot probe: 200 without a completion; starting anyway (probe.ok=false)');
+      }
     }
     state.phase = 'running';
     log(`running template=${TEMPLATE} node=${NODE_ID} egress=${useProxy ? state.egress.ip : 'direct'} run=${state.runId}`);
@@ -1070,6 +1380,28 @@ async function startAll() {
     state.phase = 'error';
     state.lastError = e.message;
     log('start failed:', e.message);
+    // Only roll back the component that actually failed. A quota or egress
+    // problem is not evidence that a freshly installed zen-direct is bad, and
+    // reverting it there would silently undo a good update.
+    const CORE_ASSETS = new Set(['zen-direct']);
+    const targets = assetChanges.filter((n) => {
+      if (stage === 'egress') return !CORE_ASSETS.has(n);
+      if (stage === 'start' || stage === 'health') return CORE_ASSETS.has(n);
+      return false;
+    });
+    if (!binaryRollbackInFlight && targets.length) {
+      const restored = targets.filter((n) => restoreAssetBackup(n));
+      if (restored.length) {
+        binaryRollbackInFlight = true;
+        log(`rolled back to the previous binaries (${restored.join(',')}); retrying`);
+        bootstrapInFlight = false;
+        try {
+          return await startAll();
+        } finally {
+          binaryRollbackInFlight = false;
+        }
+      }
+    }
     throw e;
   } finally {
     bootstrapInFlight = false;
@@ -1087,9 +1419,42 @@ async function stopAll() {
   if (!state.gateway) state.gatewayHealth = null;
 }
 
-async function restartAll() {
+async function restartAll(carriedAssetChanges) {
   await stopAll();
-  await startAll();
+  await startAll(carriedAssetChanges);
+}
+
+// Manual binary refresh. Drops the cached release list, restarts everything so
+// prepareAssets() re-checks each file, and reports what changed in /status.
+let maintenanceInFlight = false;
+let reloadInFlight = false;
+async function reloadBinaries() {
+  if (reloadInFlight) return;
+  if (state.rotateInFlight) {
+    log('binary reload skipped: rotate in progress');
+    return;
+  }
+  reloadInFlight = true;
+  try {
+    log('binary reload requested');
+    binaryRollbackInFlight = false;
+    // A manual reload is the way to retry a release that was rolled back.
+    rollbackKeep.clear();
+    // Fetch before stopping anything: a failed download must not take the node
+    // down, and restartAll() stops the gateway before startAll() runs.
+    const prepared = await prepareAssets(true);
+    // Hand the change list to startAll(): the files are already swapped by the
+    // time it runs its own prepare, so without this the rollback stage would
+    // see nothing changed and leave an unhealthy new binary in place.
+    await restartAll(prepared.changed);
+    log(`binary reload finished: phase=${state.phase} changed=${prepared.changed.join(',') || 'none'}`);
+  } catch (e) {
+    state.lastError = `binary reload failed: ${e.message}`;
+    log(`binary reload failed: ${e.message}`);
+    throw e;
+  } finally {
+    reloadInFlight = false;
+  }
 }
 
 async function restartGatewayOnly() {
@@ -1106,12 +1471,21 @@ async function restartGatewayOnly() {
 
 async function rotate(reason = 'manual') {
   if (state.rotateInFlight) return;
+  if (reloadInFlight) {
+    log('rotate skipped: binary reload in progress');
+    return;
+  }
+  if (bootstrapInFlight) {
+    log('rotate skipped: bootstrap in progress');
+    return;
+  }
   state.rotateInFlight = true;
   try {
     log(`rotate start reason=${reason}`);
     if (EGRESS_MODE === 'auto') {
       await rotateEgress(reason);
       if (!(await verifyEgress(60000))) throw new Error('egress check after rotate failed');
+      state.egressFallbackToDirect = false;
     }
     if (state.gateway) await state.gateway.stop();
     startGateway(EGRESS_MODE === 'auto');
@@ -1124,6 +1498,10 @@ async function rotate(reason = 'manual') {
     state.up429Base = state.up429;
     state.lastRotateAt = Date.now();
     log(`rotate done reason=${reason} egress=${state.egress.ip || state.egressIp}`);
+    if (!(await probeChatWithRecovery('rotate'))) {
+      state.lastError = 'chat probe after rotate failed';
+      log('rotate: chat probe after rotate failed (rotation itself kept)');
+    }
   } catch (e) {
     state.lastError = e.message;
     log('rotate failed:', e.message);
@@ -1164,7 +1542,7 @@ function startHeartbeat() {
 function startWatchdog() {
   if (watchdogTimer) return;
   watchdogTimer = setInterval(async () => {
-    if (state.rotateInFlight || bootstrapInFlight) return;
+    if (state.rotateInFlight || bootstrapInFlight || reloadInFlight) return;
     if (state.phase === 'error' && Date.now() - state.lastBootstrapAt > 60000) {
       log('watchdog: retrying bootstrap after error');
       startAll().catch((e) => log('retry failed:', e.message));
@@ -1222,6 +1600,19 @@ function startWatchdog() {
       log('watchdog: max run reached, rotating');
       await rotate('maxrun');
     }
+
+    if (PROBE_CHAT_INTERVAL_SEC > 0 && state.phase === 'running'
+      && !state.rotateInFlight && !bootstrapInFlight && !reloadInFlight
+      && Date.now() - (state.lastProbeAt || state.startedAtGateway || state.startedAt) >= PROBE_CHAT_INTERVAL_SEC * 1000) {
+      // Hold the same flag the control endpoints check, so a manual /rotate or
+      // /stop answers 409 instead of racing the probe.
+      state.rotateInFlight = true;
+      try {
+        if (state.phase === 'running') await probeChatWithRecovery('periodic');
+      } finally {
+        state.rotateInFlight = false;
+      }
+    }
   }, 15000);
 }
 
@@ -1269,10 +1660,13 @@ function manifest() {
     templateType: TEMPLATE,
     version: VERSION,
     publicUrl: PUBLIC_URL,
-    capabilities: ['start', 'stop', 'restart', 'rotate', 'logs', 'update', 'rollback'],
+    capabilities: ['start', 'stop', 'restart', 'rotate', 'reload', 'logs', 'update', 'rollback'],
     update: { protocol: '1', maxBytes: UPDATE_MAX_BYTES, restartModes: ['exec', 'exit', 'crash'] },
     healthPath: '/health',
     dataPath: '/v1',
+    probe: state.lastProbe || null,
+    probeChatIntervalSec: PROBE_CHAT_INTERVAL_SEC,
+    egressProbeIntervalSec: PROBE_INTERVAL_SEC,
   };
 }
 
@@ -1362,6 +1756,10 @@ async function status() {
     },
     egress: state.egress,
     egressFallbackToDirect: !!state.egressFallbackToDirect,
+    update: state.lastBinaryUpdate || null,
+    lastBinaryCheck: state.lastBinaryCheck || null,
+    binaries: await binariesState(),
+    probe: state.lastProbe || null,
   };
 }
 
@@ -1377,25 +1775,65 @@ async function handleControl(req, res, u) {
     }
     if (req.method === 'GET' && p === '/manifest') return json(res, 200, manifest());
     if (req.method === 'GET' && p === '/status') return json(res, 200, await status());
+    if (req.method === 'POST' && p === '/reload') {
+      if (maintenanceInFlight || bootstrapInFlight || reloadInFlight || state.rotateInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
+      reloadBinaries().catch((e) => log('reload error:', e.message));
+      return json(res, 202, {
+        ok: true,
+        note: 'checking the release for newer binaries; see /status update and binaries',
+      });
+    }
     if (req.method === 'GET' && p === '/logs') {
       const tail = Math.min(1000, Math.max(1, Number(u.searchParams.get('tail') || 200)));
       return json(res, 200, { lines: ring.slice(-tail) });
     }
     if (req.method === 'POST' && p === '/start') {
-      if (state.phase === 'running' || state.phase === 'starting') return json(res, 409, { error: 'already running' });
-      startAll().catch((e) => log('start error:', e.message));
+      if (maintenanceInFlight || bootstrapInFlight || reloadInFlight || state.rotateInFlight
+        || state.phase === 'running' || state.phase === 'starting') {
+        return json(res, 409, { error: 'already running' });
+      }
+      maintenanceInFlight = true;
+      startAll()
+        .catch((e) => log('start error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/stop') {
-      stopAll().catch((e) => log('stop error:', e.message));
+      // A stop that lands during a reload or rotate would answer 202 and then
+      // be undone by the restart those operations perform.
+      if (maintenanceInFlight || bootstrapInFlight || reloadInFlight || state.rotateInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
+      maintenanceInFlight = true;
+      stopAll()
+        .catch((e) => log('stop error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/restart') {
-      restartAll().catch((e) => log('restart error:', e.message));
+      // startAll() returns immediately while bootstrapInFlight is set, so a
+      // restart during a boot would stop the gateway and never start it again.
+      // maintenanceInFlight also covers the stopAll() window, before startAll()
+      // has set bootstrapInFlight.
+      if (maintenanceInFlight || bootstrapInFlight || state.rotateInFlight || reloadInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
+      maintenanceInFlight = true;
+      restartAll()
+        .catch((e) => log('restart error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/rotate') {
-      rotate('manual').catch((e) => log('rotate error:', e.message));
+      if (maintenanceInFlight || bootstrapInFlight || state.rotateInFlight || reloadInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
+      maintenanceInFlight = true;
+      rotate('manual')
+        .catch((e) => log('rotate error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/update') return handleUpdate(req, res);
@@ -1584,6 +2022,12 @@ process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
 
 reportPreviousExit();
 
+
+// Blocks inserted here run before the socket is bound, which is the only point
+// where a template can still re-exec with different V8 flags. Anything that
+// calls server.listen() earlier makes that impossible: the parent and child
+// then race for the port and the parent wins with the old heap.
+
 server.listen(PORT, '0.0.0.0', () => {
   if (ENV_FILE) log(`config file: ${ENV_FILE.file} (${ENV_FILE.applied} value(s) applied from ${ENV_FILE.keys.length} key(s))`);
   log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);
@@ -1708,6 +2152,9 @@ function scheduleRestart(mode) {
     doRestart(mode).catch((e) => {
       log('self-update restart failed:', e.message);
       state.restarting = false;
+      // Leaving this set blocks every later POST, including update and rollback,
+      // so a failed restart would lock the control API until the process dies.
+      state.updating = false;
     });
   }, 300);
   timer.unref();
