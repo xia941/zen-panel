@@ -5,16 +5,18 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp-wireproxy
- * Version:  2026.12.08.1
+ * Version:  2026.12.10.3-o2a
  *
  * Deploy:
  *   1) Put this file on the host as index.js
  *   2) Set PORT (platform-provided), NODE_TOKEN, optional PUBLIC_URL
  *   3) node index.js
  *
+ * Gateway: opencode2api (anonymous + in-process WARP), no external tunnel.
+ *
  * Public:
  *   GET /healthz              platform liveness
- *   GET /health               gateway health (run_id / egress_ip / stats)
+ *   GET /health               gateway health (run_id / egress_ip / probe)
  *   /v1/*                     OpenAI-compatible data plane (SSE passthrough)
  *   GET /                     tiny status page
  *
@@ -39,7 +41,6 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
-const tls = require('tls');
 const { spawn } = require('child_process');
 const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
@@ -51,10 +52,8 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy';
-const VERSION = '2026.12.08.1';
+const VERSION = '2026.12.10.3-o2a';
 const DEFAULT_NODE_ID = 'warp-wireproxy-1';
-const DEFAULT_ALLOW_FALLBACK = false;
-const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
 
 // ---- config file ---------------------------------------------------------
 // Many panels give you SFTP but no way to set environment variables. Read a
@@ -139,39 +138,19 @@ function distinctPort(value, exclude) {
 }
 
 let ZEN_PORT = distinctPort(env.ZEN_PORT || 18081, [PORT]);
-let EGRESS_PORT = distinctPort(env.EGRESS_PORT || 18080, [PORT, ZEN_PORT]);
-const EGRESS_MODE = String(env.EGRESS_MODE || 'auto').toLowerCase() === 'direct' ? 'direct' : 'auto';
-let ALLOW_DIRECT_FALLBACK = env.ALLOW_DIRECT_FALLBACK == null ? DEFAULT_ALLOW_FALLBACK : env.ALLOW_DIRECT_FALLBACK !== '0';
-let MAX_RUN_SEC = Number(env.MAX_RUN_SEC || 0);
 let PROBE_INTERVAL_SEC = Math.max(30, Number(env.PROBE_INTERVAL_SEC || 300));
-const ROTATE_429_GRACE_SEC = Math.max(0, Number(env.ROTATE_429_GRACE_SEC == null ? 90 : env.ROTATE_429_GRACE_SEC));
-const BOOT_PROBE_TRIES = Math.max(0, Number(env.BOOT_PROBE_TRIES == null ? 12 : env.BOOT_PROBE_TRIES));
+// Startup readiness is the gateway's /healthz. The chat probe is evidence, not
+// a repair loop: a 429 is recorded and left to opencode2api's WARP retries.
+let BOOT_PROBE_TRIES = Math.max(0, Number(env.BOOT_PROBE_TRIES == null ? 3 : env.BOOT_PROBE_TRIES));
 const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC || 60));
-// Boot probing: a 429 means the free quota for this egress IP is gone, so it
-// is worth rotating. Anything else (timeout / 5xx / socket error) is usually a
-// cold gateway or a transient blip -- retry the same egress instead of burning
-// a fresh WARP account on every attempt.
-const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
-const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
 const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
-// How many times a 429 may be answered with a fresh gateway session before the
-// egress is rotated. 429 is a per-session free-quota answer, so rotating first
-// burned a 30-60s pool walk for a condition that a new session clears.
-const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
-// Periodic real-completion probe. 3600 = hourly; 0 disables it.
-const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 3600 : env.PROBE_CHAT_INTERVAL_SEC));
+// Periodic real-completion probe. 900 seconds by default; 0 disables it.
+let PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 900 : env.PROBE_CHAT_INTERVAL_SEC));
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
-// Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
-let ROTATE_429_THRESHOLD = Math.max(0, Number(env.ROTATE_429_THRESHOLD == null ? 1 : env.ROTATE_429_THRESHOLD));
-let ROTATE_EGRESS_FAILS = Math.max(1, Number(env.ROTATE_EGRESS_FAILS || 3));
-let ROTATE_INTERVAL_SEC = Math.max(0, Number(env.ROTATE_INTERVAL_SEC || 0));
 const LOG_DIR = path.resolve(env.LOG_DIR || '.zen');
 const ASSET_DIR = path.join(LOG_DIR, 'assets');
 const SCRIPT_DIR = path.join(LOG_DIR, 'scripts');
-const ASSETS_BASE_URL = String(env.ASSETS_BASE_URL || DEFAULT_ASSETS_BASE).replace(/\/+$/, '');
-let ZEN_DIRECT_PATH = env.ZEN_DIRECT_PATH ? path.resolve(env.ZEN_DIRECT_PATH) : path.join(ASSET_DIR, 'zen-direct');
-let WIREPROXY_PATH = env.WIREPROXY_PATH ? path.resolve(env.WIREPROXY_PATH) : path.join(ASSET_DIR, 'wireproxy');
 const LOG_MAX_MB = Number(env.LOG_MAX_MB || 10);
 const LOG_KEEP = Number(env.LOG_KEEP || 3);
 const BOOT_ID = crypto.randomUUID();
@@ -258,7 +237,7 @@ function rotateLog() {
   } catch {}
 }
 
-// 子进程日志（gateway/wireproxy/命令输出）不受 node.log 轮转覆盖，
+// 子进程日志（opencode2api/命令输出）不受 node.log 轮转覆盖，
 // 这里定期按大小截断并按天数清理，避免长期运行把磁盘写满。
 const LOG_SWEEP_INTERVAL_SEC = Math.max(60, Number(env.LOG_SWEEP_INTERVAL_SEC || 600));
 const LOG_CHILD_MAX_MB = Math.max(1, Number(env.LOG_CHILD_MAX_MB || LOG_MAX_MB));
@@ -382,33 +361,6 @@ async function fetchText(url, timeoutMs = 30000) {
   return (await fetchBuffer(url, timeoutMs)).toString('utf8');
 }
 
-let checksums = null;
-let checksumsAt = 0;
-// The list must expire. A node that runs for days would otherwise keep
-// comparing against the release it saw at startup and never notice a new build,
-// which is why an update needed a full process restart.
-const CHECKSUM_TTL_MS = 5 * 60 * 1000;
-async function loadChecksums(force = false) {
-  if (!force && checksums && (Date.now() - checksumsAt) < CHECKSUM_TTL_MS) return checksums;
-  try {
-    const text = await fetchText(`${ASSETS_BASE_URL}/sha256sums.txt`, 30000);
-    const map = {};
-    for (const line of text.split(/\r?\n/)) {
-      const m = line.trim().match(/^([0-9a-f]{64})\s+\*?(.+)$/i);
-      if (m) map[m[2]] = m[1].toLowerCase();
-    }
-    checksums = map;
-    checksumsAt = Date.now();
-    log(`checksums loaded (${Object.keys(map).length})`);
-  } catch (e) {
-    log('checksums unavailable:', e.message);
-    checksums = {};
-    // Retry later rather than caching the failure forever.
-    checksumsAt = Date.now();
-  }
-  return checksums;
-}
-
 function sha256File(file) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -419,7 +371,7 @@ function sha256File(file) {
   });
 }
 
-// Hashing a 92 MB sing-box on every /status would be wasteful; the file only
+// Hashing the gateway binary on every /status would be wasteful; the file only
 // changes when mtime or size changes.
 const shaCache = new Map();
 async function sha256FileCached(file) {
@@ -458,120 +410,6 @@ async function downloadToFile(url, dest, want, executable) {
     try { await fsp.rm(tmp, { force: true }); } catch {}
     throw e;
   }
-}
-
-async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
-  const dest = path.join(dir, name);
-  // A binary restored from .bak must not be re-fetched: the release still says
-  // the new build, and comparing again would pull the bad file straight back
-  // and undo the rollback.
-  if (rollbackKeep.has(name) && fs.existsSync(dest)) {
-    if (executable) {
-      try { fs.chmodSync(dest, 0o755); } catch {}
-    }
-    return dest;
-  }
-  const sums = await loadChecksums();
-  const want = sums[name];
-  if (fs.existsSync(dest)) {
-    if (!want) {
-      if (executable) {
-        try { fs.chmodSync(dest, 0o755); } catch {}
-      }
-      return dest;
-    }
-    const got = await sha256File(dest);
-    if (got === want) {
-      if (executable) {
-        try { fs.chmodSync(dest, 0o755); } catch {}
-      }
-      return dest;
-    }
-    // Keep the build that is currently working. If the replacement fails to
-    // start, startAll() can put this back instead of leaving the node broken
-    // until the container is rebuilt.
-    try {
-      fs.copyFileSync(dest, `${dest}.bak`);
-    } catch (e) {
-      log(`backup ${name} failed:`, e.message);
-    }
-    log(`asset ${name} checksum mismatch, redownloading`);
-  }
-  fs.mkdirSync(dir, { recursive: true });
-  log(`downloading ${url}`);
-  const { bytes, sha } = await downloadToFile(url, dest, want, executable);
-  log(`asset ${name} ready (${bytes} bytes sha=${sha.slice(0, 12)})`);
-  return dest;
-}
-
-// Names restored from .bak in this process; ensureAsset() honours them.
-const rollbackKeep = new Set();
-
-function restoreAssetBackup(name) {
-  // Assets live in ASSET_DIR, the vpngate scripts in SCRIPT_DIR.
-  for (const dir of [ASSET_DIR, SCRIPT_DIR]) {
-    const dest = path.join(dir, name);
-    const bak = `${dest}.bak`;
-    try {
-      if (!fs.existsSync(bak)) continue;
-      fs.rmSync(dest, { force: true });
-      fs.renameSync(bak, dest);
-      fs.chmodSync(dest, 0o755);
-      rollbackKeep.add(name);
-      log(`restored ${name} from .bak after a failed start`);
-      return true;
-    } catch (e) {
-      log(`restore ${name} failed:`, e.message);
-      return false;
-    }
-  }
-  return false;
-}
-
-async function binariesState() {
-  const out = {};
-  for (const name of ['zen-direct', 'sing-box', 'wireproxy', 'wgcf']) {
-    const p = path.join(ASSET_DIR, name);
-    try {
-      if (!fs.existsSync(p)) continue;
-      const st = fs.statSync(p);
-      out[name] = {
-        exists: true,
-        size: st.size,
-        mtime: st.mtime.toISOString(),
-        sha256: await sha256FileCached(p),
-        backup: fs.existsSync(`${p}.bak`),
-      };
-    } catch (e) {
-      out[name] = { exists: false, error: e.message };
-    }
-  }
-  return out;
-}
-
-function findZenDirect() {
-  const candidates = [env.ZEN_DIRECT_PATH, path.resolve('zen-direct'), path.resolve('bin/zen-direct')].filter(Boolean);
-  for (const c of candidates) {
-    try { if (fs.existsSync(c) && fs.statSync(c).isFile()) return path.resolve(c); } catch {}
-  }
-  return '';
-}
-
-// A manual reload makes the release the source of truth for the rest of the
-// process. Without this a stale `zen-direct` shipped next to index.js keeps
-// winning the lookup and the reload reports success while the old binary runs.
-let zenDirectReleasePinned = false;
-async function ensureZenDirect(refresh = false) {
-  if (refresh) zenDirectReleasePinned = true;
-  if (!zenDirectReleasePinned) {
-    const local = findZenDirect();
-    if (local) {
-      try { fs.chmodSync(local, 0o755); } catch {}
-      return local;
-    }
-  }
-  if (env.ZEN_DIRECT_URL) return ensureAsset('zen-direct', env.ZEN_DIRECT_URL, true);
-  return ensureAsset('zen-direct', `${ASSETS_BASE_URL}/zen-direct`, true);
 }
 
 function runCommand(cmd, args, opts = {}) {
@@ -706,7 +544,7 @@ function httpGetJson(port, pathname, timeoutMs = 5000) {
   });
 }
 
-function httpPostJson(port, pathname, body, timeoutMs = 60000) {
+function httpPostJson(port, pathname, body, timeoutMs = 60000, authorization = '') {
   return new Promise((resolve, reject) => {
     const data = Buffer.from(body);
     const req = http.request({
@@ -717,7 +555,7 @@ function httpPostJson(port, pathname, body, timeoutMs = 60000) {
       headers: {
         'content-type': 'application/json',
         'content-length': data.length,
-        authorization: 'Bearer public',
+        authorization: authorization || `Bearer ${LOCAL_KEY}`,
         'user-agent': `zen-node/${VERSION}`,
       },
       timeout: timeoutMs,
@@ -740,7 +578,13 @@ async function probeChat() {
     max_tokens: 8,
     stream: true,
   });
-  return httpPostJson(ZEN_PORT, '/v1/chat/completions', body, BOOT_PROBE_TIMEOUT_SEC * 1000);
+  return httpPostJson(
+    ZEN_PORT,
+    '/v1/chat/completions',
+    body,
+    BOOT_PROBE_TIMEOUT_SEC * 1000,
+    `Bearer ${LOCAL_KEY}`,
+  );
 }
 
 // A 200 alone proves nothing: the gateway can answer with an error envelope or
@@ -769,24 +613,18 @@ function recordProbe(context, status, ok, extra) {
 }
 
 let probeInFlight = false;
-// Same recovery ladder as the boot probe, for rotate and periodic checks.
-// Runs at most one probe at a time and never calls rotate(), so the caller can
-// hold state.rotateInFlight while it runs.
+// Probe only. A 429 is recorded and left alone: opencode2api owns WARP exit
+// selection and retry, and the node must not rotate exits, restart the gateway
+// or clear any session in response.
 async function probeChatWithRecovery(context) {
   if (probeInFlight) {
     log(`probe (${context}) skipped: another probe is in flight`);
     return false;
   }
   probeInFlight = true;
-  // BOOT_PROBE_TRIES=0 disables the boot probe only; an explicit rotate/hourly
-  // probe still gets one attempt instead of recording a false failure.
-  // The hourly probe is a health sample, not a repair job: resetting sessions
-  // and rotating egress every hour is worse than reporting the 429 as-is.
   const periodic = context === 'periodic';
   const tries = periodic ? 1 : Math.max(1, BOOT_PROBE_TRIES);
   try {
-    let sessionResets = 0;
-    let rotations = 0;
     let attempt = 0;
     let lastStatus = 0;
     let lastLatencyMs = 0;
@@ -810,51 +648,12 @@ async function probeChatWithRecovery(context) {
       }
       if (lastStatus === 200) {
         log(`probe (${context}) #${attempt}/${tries} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
+      } else if (lastStatus === 429) {
+        log(`probe (${context}) #${attempt}/${tries} -> 429 (recorded; WARP retry belongs to opencode2api)`);
       } else {
         log(`probe (${context}) #${attempt}/${tries} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
       }
-      if (periodic || attempt >= tries) break;
-      // A 429 is a per-session answer: clear the session first, and only walk
-      // the egress pool once those resets are spent.
-      if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-        sessionResets++;
-        log(`probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-        try {
-          await resetGatewaySession();
-        } catch (e) {
-          log('probe session reset failed:', (e && e.message) || String(e));
-        }
-        continue;
-      }
-      // A direct-fallback node has no egress to rotate; restarting the gateway
-      // with proxy=true here would point it at a dead port.
-      if (lastStatus === 429 && EGRESS_MODE === 'auto' && state.egress.state === 'running'
-        && !state.egressFallbackToDirect && rotations < BOOT_PROBE_MAX_ROTATE) {
-        rotations++;
-        log(`probe rotating egress for 429 (${rotations}/${BOOT_PROBE_MAX_ROTATE})`);
-        try {
-          await rotateEgress('probe');
-        } catch (e) {
-          log('probe rotate failed:', (e && e.message) || String(e));
-          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
-          continue;
-        }
-        if (state.gateway) await state.gateway.stop();
-        startGateway(true);
-        const health = await waitGatewayHealth(120000);
-        if (!health) {
-          log('probe rotate: gateway health timeout');
-          break;
-        }
-        state.gatewayHealth = health;
-        state.runId = health.run_id || state.runId;
-        state.egressIp = health.egress_ip || state.egress.ip || '';
-        state.up429 = Number((health.stats && health.stats.up429) || 0);
-        state.up429Base = state.up429;
-        state.lastRotateAt = Date.now();
-        continue;
-      }
-      if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+      if (attempt < tries && BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
     }
     recordProbe(context, lastStatus, false, { attempt, latencyMs: lastLatencyMs, body: lastBody });
     log(`probe (${context}) failed after ${attempt} attempt(s): status=${lastStatus} ${probeBodySnippet(lastBody)}`);
@@ -864,130 +663,20 @@ async function probeChatWithRecovery(context) {
   }
 }
 
-// An HTTP proxy needs CONNECT for https targets; sending an absolute
-// https:// URL in a plain GET only ever works for http.
-function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({
-      host: '127.0.0.1',
-      port: proxyPort,
-      method: 'CONNECT',
-      path: `${host}:${port}`,
-      headers: { Host: `${host}:${port}` },
-      timeout: timeoutMs,
-    });
-    req.on('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        reject(new Error(`CONNECT ${res.statusCode}`));
-        return;
-      }
-      resolve(socket);
-    });
-    req.on('timeout', () => req.destroy(new Error('connect timeout')));
-    req.on('error', reject);
-    req.end();
-  });
-}
-
-function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
-  return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
-    .then((socket) => new Promise((resolve, reject) => {
-      const u = new URL(targetUrl);
-      const req = https.request({
-        host: u.hostname,
-        port: 443,
-        method: 'GET',
-        path: u.pathname + (u.search || ''),
-        headers: { Host: u.host, 'User-Agent': `zen-node/${VERSION}` },
-        timeout: timeoutMs,
-        // The tunnel is already established; reuse it instead of dialing out.
-        createConnection: () => socket,
-        agent: false,
-      }, (res) => {
-        let data = '';
-        res.setEncoding('utf8');
-        res.on('data', (c) => { data += c; });
-        res.on('end', () => resolve({ status: res.statusCode, body: data }));
-      });
-      req.on('timeout', () => req.destroy(new Error('timeout')));
-      req.on('error', reject);
-      req.end();
-    }));
-}
-
-function proxyHttpGet(proxyPort, targetUrl, timeoutMs = 10000) {
-  if (String(targetUrl).startsWith('https://')) {
-    return proxyHttpsGet(proxyPort, targetUrl, timeoutMs);
-  }
-  return new Promise((resolve, reject) => {
-    const u = new URL(targetUrl);
-    const req = http.request({
-      host: '127.0.0.1',
-      port: proxyPort,
-      method: 'GET',
-      path: targetUrl,
-      headers: { Host: u.host, 'User-Agent': `zen-node/${VERSION}` },
-      timeout: timeoutMs,
-    }, (res) => {
-      let data = '';
-      res.setEncoding('utf8');
-      res.on('data', (c) => { data += c; });
-      res.on('end', () => resolve({ status: res.statusCode, body: data }));
-    });
-    req.on('timeout', () => req.destroy(new Error('timeout')));
-    req.on('error', reject);
-    req.end();
-  });
-}
-
-function waitTcp(port, timeoutMs = 30000) {
-  return new Promise((resolve) => {
-    const deadline = Date.now() + timeoutMs;
-    const tick = () => {
-      const s = net.connect({ host: '127.0.0.1', port });
-      s.once('connect', () => { s.destroy(); resolve(true); });
-      s.once('error', () => {
-        s.destroy();
-        if (Date.now() < deadline) setTimeout(tick, 300);
-        else resolve(false);
-      });
-    };
-    tick();
-  });
-}
-
-async function waitGatewayHealth(timeoutMs = 120000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const r = await httpGetJson(ZEN_PORT, '/health', 3000);
-      if (r.status === 200 && r.json && (r.json.run_id || r.json.egress_ip)) return r.json;
-    } catch {}
-    await sleep(1000);
-  }
-  return null;
-}
-
 const state = {
   phase: 'starting',
   startedAt: Date.now(),
   startedAtGateway: 0,
+  gatewayReadyAt: 0,
   lastError: '',
   gateway: null,
-  singbox: null,
   gatewayHealth: null,
-  egress: { type: TEMPLATE, state: 'stopped', lastCheck: '', ip: '' },
+  gatewayVersion: '',
   runId: '',
-  egressIp: '',
-  up429: 0,
-  up429Base: 0,
-  lastRotateAt: 0,
   lastProbe: null,
   lastProbeAt: 0,
   rotateInFlight: false,
   lastBootstrapAt: 0,
-  lastEgressCheck: 0,
   updating: false,
   restarting: false,
 };
@@ -995,218 +684,8 @@ const state = {
 let bootstrapInFlight = false;
 let binaryRollbackInFlight = false;
 
-async function startWireproxy() {
-  const cfg = path.join(LOG_DIR, 'wireproxy.conf');
-  if (!fs.existsSync(cfg)) throw new Error('missing wireproxy.conf');
-  if (state.singbox) {
-    await state.singbox.stop();
-    state.singbox = null;
-  }
-  state.singbox = new Child('wireproxy', WIREPROXY_PATH, ['-c', cfg], {
-    logFile: path.join(LOG_DIR, 'wireproxy.log'),
-    cwd: LOG_DIR,
-    env: {
-      ...process.env,
-      NO_PROXY: '127.0.0.1,localhost',
-      no_proxy: '127.0.0.1,localhost',
-      GOMEMLIMIT: env.WIREPROXY_GOMEMLIMIT || '24MiB',
-      GOGC: env.WIREPROXY_GOGC || '40',
-    },
-  });
-  state.singbox.start();
-}
-
-async function stopEgress() {
-  const sb = state.singbox;
-  if (sb) {
-    await sb.stop();
-    if (state.singbox === sb) state.singbox = null;
-  }
-  if (!state.singbox) state.egress.state = 'stopped';
-}
-
-function httpsViaProxy(proxyPort, host, reqPath, timeoutMs = 10000) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({
-      host: '127.0.0.1',
-      port: proxyPort,
-      method: 'CONNECT',
-      path: `${host}:443`,
-      headers: { Host: `${host}:443`, 'User-Agent': `zen-node/${VERSION}` },
-      timeout: timeoutMs,
-    });
-    req.on('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        reject(new Error(`CONNECT ${host} -> ${res.statusCode}`));
-        return;
-      }
-      const t = tls.connect({ socket, servername: host }, () => {
-        t.write(
-          `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: zen-node/${VERSION}\r\nConnection: close\r\n\r\n`,
-        );
-      });
-      let data = '';
-      t.setEncoding('utf8');
-      t.on('data', (c) => { data += c; });
-      t.on('end', () => {
-        const idx = data.indexOf('\r\n\r\n');
-        const body = idx >= 0 ? data.slice(idx + 4) : data;
-        const status = Number((data.match(/^HTTP\/\d\.\d (\d+)/) || [])[1] || 0);
-        resolve({ status, body });
-      });
-      t.on('error', reject);
-      t.setTimeout(timeoutMs, () => t.destroy(new Error('tls timeout')));
-    });
-    req.on('timeout', () => req.destroy(new Error('connect timeout')));
-    req.on('error', reject);
-    req.end();
-  });
-}
-
-const EGRESS_CHECK_URLS = [
-  { host: 'api.ipify.org', path: '/' },
-  { host: 'icanhazip.com', path: '/' },
-  { host: 'checkip.amazonaws.com', path: '/' },
-  { host: 'ipinfo.io', path: '/ip' },
-];
-
-// AAAA-only hosts: a 200 with an IPv6 body proves the tunnel really carries
-// IPv6, which is what gives WARP a per-account egress address instead of the
-// shared IPv4 NAT pool that trips the upstream free-usage limit.
-const EGRESS_IPV6_URLS = [
-  { host: 'ipv6.icanhazip.com', path: '/' },
-  { host: 'api6.ipify.org', path: '/' },
-];
-
-let lastIpv6Probe = 0;
-
-async function probeIpv6() {
-  for (const u of EGRESS_IPV6_URLS) {
-    try {
-      const r = await httpsViaProxy(EGRESS_PORT, u.host, u.path, 6000);
-      const ip = String(r.body || '').trim().split(/\s+/)[0];
-      if (r.status === 200 && /^[0-9a-f:]+$/i.test(ip) && ip.includes(':')) {
-        state.egress.ip6 = ip;
-        return ip;
-      }
-    } catch {}
-  }
-  state.egress.ip6 = '';
-  return '';
-}
-
-async function verifyEgress(timeoutMs = 30000) {
-  const deadline = Date.now() + timeoutMs;
-  let last = 'no attempt';
-  while (Date.now() < deadline) {
-    for (const u of EGRESS_CHECK_URLS) {
-      try {
-        const r = await httpsViaProxy(EGRESS_PORT, u.host, u.path, 8000);
-        const ip = String(r.body || '').trim().split(/\s+/)[0];
-        if (r.status === 200 && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
-          state.egress.ip = ip;
-          state.egress.state = 'running';
-          state.egress.lastCheck = new Date().toISOString();
-          state.lastEgressCheck = Date.now();
-          if (Date.now() - lastIpv6Probe > 600000) {
-            lastIpv6Probe = Date.now();
-            probeIpv6().catch(() => {});
-          }
-          return true;
-        }
-        last = `${u.host} status=${r.status} body=${String(r.body || '').slice(0, 40)}`;
-      } catch (e) {
-        last = `${u.host} ${e.message}`;
-      }
-    }
-    await sleep(2000);
-  }
-  log(`egress check failed: ${last}`);
-  state.egress.state = 'error';
-  state.egress.lastCheck = new Date().toISOString();
-  return false;
-}
-
-// Drop the stored gateway session so the next request registers a new one.
-// opencode.ai's free quota is attached to the session, not the exit IP, which is
-// why a 429 survived a full node rotation.
-async function resetGatewaySession() {
-  const p = path.join(LOG_DIR, 'shim_sessions.json');
-  let count = 0;
-  try {
-    const raw = await fsp.readFile(p, 'utf8');
-    const data = JSON.parse(raw);
-    if (data && typeof data === 'object') {
-      const ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
-      count = ids.length;
-      if (ids.length) {
-        // Keep a record: a reused poisoned session must be diagnosable later.
-        try {
-          await fsp.appendFile(
-            path.join(LOG_DIR, 'poison_archive.txt'),
-            `# window ended ${new Date().toISOString()} (${ids.length} ids) [reset]\n${ids.join('\n')}\n`,
-          );
-        } catch {}
-      }
-    }
-  } catch {}
-  await fsp.writeFile(p, '{}');
-  // The gateway keeps the session in memory, so restart it to force a re-register.
-  if (state.gateway && !state.gateway.exited) {
-    try { await state.gateway.stop(); } catch {}
-    state.gateway = null;
-    await sleep(500);
-    // Never point the gateway at a proxy that is not serving: a direct-fallback
-    // node has stopped egress, so it must restart direct.
-    const useProxy = EGRESS_MODE === 'auto' && state.egress && state.egress.state === 'running';
-    startGateway(useProxy);
-  }
-  log(`gateway session reset (${count} dropped)`);
-  return count;
-}
-
-function startGateway(useProxy) {
-  try { fs.chmodSync(ZEN_DIRECT_PATH, 0o755); } catch {}
-  const gatewayRunId = crypto.randomUUID();
-  const gatewayEnv = {
-    ...process.env,
-    PORT: String(ZEN_PORT),
-    LOG_FILE: path.join(LOG_DIR, 'gateway.log'),
-    SHIM_SESSION_FILE: path.join(LOG_DIR, 'shim_sessions.json'),
-    DIRECT_DIAG: '1',
-    DIRECT_DEBUG: '0',
-    DIRECT_CONCURRENCY: '16',
-    DIRECT_FREELIMIT_COOLDOWN: '0',
-    DIRECT_FRESH_PER_TURN: '0',
-    ZEN_TLS: 'bun',
-    ZEN_RUN_ID: gatewayRunId,
-    GITHUB_RUN_ID: gatewayRunId,
-    GITHUB_REPOSITORY: `node/${NODE_ID}`,
-    DIRECT_SIDECAR: 'off',
-    NO_PROXY: '127.0.0.1,localhost',
-    no_proxy: '127.0.0.1,localhost',
-  };
-  for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']) {
-    delete gatewayEnv[k];
-  }
-  if (useProxy) {
-    gatewayEnv.HTTPS_PROXY = `http://127.0.0.1:${EGRESS_PORT}`;
-    gatewayEnv.HTTP_PROXY = `http://127.0.0.1:${EGRESS_PORT}`;
-    gatewayEnv.https_proxy = gatewayEnv.HTTPS_PROXY;
-    gatewayEnv.http_proxy = gatewayEnv.HTTP_PROXY;
-  }
-  state.gateway = new Child('gateway', ZEN_DIRECT_PATH, [], {
-    logFile: path.join(LOG_DIR, 'gateway.stdio.log'),
-    cwd: LOG_DIR,
-    env: gatewayEnv,
-  });
-  state.gateway.start();
-  state.startedAtGateway = Date.now();
-}
-
-// Snapshot both directories instead of only zen-direct: this template also
-// fetches wireproxy and wgcf, and those need the same rollback and reporting.
+// Snapshot the asset directory: the pinned opencode2api build is the only
+// binary this template fetches, and /reload reports when it changed.
 function dirSnapshot(dir) {
   const out = new Map();
   try {
@@ -1240,23 +719,9 @@ function diffAssets(before, after) {
 async function prepareAssets(refresh = false) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
-  // Dropping the list is how a forced check works; loadChecksums() refetches it.
-  if (refresh) {
-    checksums = null;
-    // A forced reload is only meaningful if the release list could actually be
-    // read. Without it ensureAsset() has no expected hash, keeps the existing
-    // file and the reload would restart the old binary while reporting ok.
-    const sums = await loadChecksums(true);
-    if (!sums['zen-direct']) {
-      throw new Error('release checksums unavailable; cannot verify zen-direct');
-    }
-  }
-
+  // A forced check re-downloads and re-verifies the pinned gateway build.
   const before = snapshotAssets();
-  ZEN_DIRECT_PATH = await ensureZenDirect(refresh);
-  if (EGRESS_MODE === 'auto') {
-    await ensureTemplateAssets();
-  }
+  await ensureTemplateAssets(refresh);
   return { changed: diffAssets(before, snapshotAssets()) };
 }
 
@@ -1284,151 +749,38 @@ async function startAll(carriedAssetChanges = []) {
       await state.gateway.stop();
       state.gateway = null;
     }
-    let useProxy = false;
-    stage = 'egress';
-    if (EGRESS_MODE === 'auto') {
-      try {
-        await bootstrapEgress();
-        state.egressFallbackToDirect = false;
-        useProxy = true;
-      } catch (e) {
-        state.lastError = e.message;
-        log('egress failed:', e.message);
-        if (!ALLOW_DIRECT_FALLBACK) throw e;
-        log('falling back to direct egress');
-        state.egressFallbackToDirect = true;
-        await stopEgress();
-      }
-    }
     stage = 'start';
-    startGateway(useProxy);
+    await startGateway();
     stage = 'health';
-    const health = await waitGatewayHealth(120000);
-    if (!health) throw new Error('gateway health timeout');
+    const health = await waitGatewayReady(240000);
+    if (!health) throw new Error('opencode2api /healthz not ready');
     state.gatewayHealth = health;
-    state.runId = health.run_id || '';
-    state.egressIp = health.egress_ip || state.egress.ip || '';
-    state.up429 = Number((health.stats && health.stats.up429) || 0);
-    state.up429Base = state.up429;
-    state.lastRotateAt = Date.now();
+    state.gatewayVersion = normalizeGatewayVersion(health.version) || state.gatewayVersion;
     stage = 'probe';
-    if (useProxy && BOOT_PROBE_TRIES > 0) {
-      let bootOk = false;
-      let bootFails = 0;
-      let bootRotations = 0;
-      let sessionResets = 0;
-      let bootAttempt = 0;
-      let lastStatus = 0;
-      let lastLatencyMs = 0;
-      let lastBody = '';
-      let lastFake = false;
-      for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
-        bootAttempt = attempt;
-        const startedAt = Date.now();
-        let r = null;
-        let err = null;
-        try {
-          r = await probeChat();
-        } catch (e) {
-          err = e;
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} error: ${e.message}`);
-        }
-        lastLatencyMs = Date.now() - startedAt;
-        lastStatus = r ? r.status : 0;
-        lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
-        lastFake = lastStatus === 200 && !probeBodyLooksLikeCompletion(lastBody);
-        if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
-          bootOk = true;
-          recordProbe('boot', 200, true, { attempt, latencyMs: lastLatencyMs });
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200 real completion ${lastLatencyMs}ms`);
-          break;
-        }
-        bootFails++;
-        if (lastStatus === 200) {
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
-        } else {
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
-        }
-        if (attempt >= BOOT_PROBE_TRIES) break;
-        // A 429 is a per-session free-quota answer, so the first reaction must
-        // be a fresh session on the same exit -- not a 30-60s node rotation
-        // that lands on an equally exhausted node. Only rotate once the session
-        // retries are spent.
-        if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-          sessionResets++;
-          log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-          try {
-            await resetGatewaySession();
-          } catch (e) {
-            log('session reset failed:', (e && e.message) || String(e));
-          }
-          continue;
-        }
-        const canRotate = lastStatus === 429
-          && bootFails >= BOOT_PROBE_ROTATE_MIN
-          && bootRotations < BOOT_PROBE_MAX_ROTATE;
-        if (!canRotate) {
-          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
-          continue;
-        }
-        bootRotations++;
-        bootFails = 0;
-        log(`boot probe rotating egress (${bootRotations}/${BOOT_PROBE_MAX_ROTATE})`);
-        try {
-          await rotateEgress('429');
-        } catch (e) {
-          log('boot rotate failed:', e.message);
-          await sleep(2000);
-          continue;
-        }
-        if (state.gateway) await state.gateway.stop();
-        startGateway(true);
-        const h2 = await waitGatewayHealth(120000);
-        if (!h2) throw new Error('gateway health timeout after boot rotate');
-        state.gatewayHealth = h2;
-        state.up429 = Number((h2.stats && h2.stats.up429) || 0);
-        state.up429Base = state.up429;
-        state.egressIp = h2.egress_ip || state.egress.ip || '';
-        state.lastRotateAt = Date.now();
-      }
-      if (!bootOk) {
-        recordProbe('boot', lastStatus, false, { attempt: bootAttempt, latencyMs: lastLatencyMs, body: lastBody });
-        if (!lastFake) {
-          throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
-        }
-        // A 200 without a completion is reported in /status.probe, but it is not
-        // proof that the data plane is down: some gateways answer the probe with
-        // an error envelope while real requests still work. Start, and let the
-        // probe stay red instead of keeping the node offline.
-        log('boot probe: 200 without a completion; starting anyway (probe.ok=false)');
-      }
+    if (BOOT_PROBE_TRIES > 0) {
+      // Non-fatal evidence only. A 429 stays in probe.ok=false; the gateway is
+      // already ready and its WARP retry policy owns the next attempt.
+      const ok = await probeChatWithRecovery('boot');
+      if (!ok) log('boot probe failed; gateway stays up with probe.ok=false');
     }
     state.phase = 'running';
-    log(`running template=${TEMPLATE} node=${NODE_ID} egress=${useProxy ? state.egress.ip : 'direct'} run=${state.runId}`);
+    const eg = await readEgressFromLog();
+    log(`running template=${TEMPLATE} node=${NODE_ID} gateway=opencode2api/${state.gatewayVersion} egress=${eg.addr || 'none'} run=${state.runId}`);
   } catch (e) {
     state.phase = 'error';
     state.lastError = e.message;
     log('start failed:', e.message);
-    // Only roll back the component that actually failed. A quota or egress
-    // problem is not evidence that a freshly installed zen-direct is bad, and
-    // reverting it there would silently undo a good update.
-    const CORE_ASSETS = new Set(['zen-direct']);
-    const targets = assetChanges.filter((n) => {
-      if (stage === 'egress') return !CORE_ASSETS.has(n);
-      if (stage === 'start' || stage === 'health') return CORE_ASSETS.has(n);
-      return false;
-    });
-    if (!binaryRollbackInFlight && targets.length) {
-      const restored = targets.filter((n) => restoreAssetBackup(n));
-      if (restored.length) {
-        binaryRollbackInFlight = true;
-        log(`rolled back to the previous binaries (${restored.join(',')}); retrying`);
-        bootstrapInFlight = false;
-        try {
-          return await startAll();
-        } finally {
-          binaryRollbackInFlight = false;
-        }
+    // A failed gateway start is the only case where the previous binary is
+    // worth restoring. Probe/quota failures never roll the binary back.
+    if (!binaryRollbackInFlight && (stage === 'start' || stage === 'health')
+      && assetChanges.includes(OPCODE2API_NAME) && rollbackGatewayAsset()) {
+      binaryRollbackInFlight = true;
+      log('rolled back opencode2api to the previous binary; retrying');
+      bootstrapInFlight = false;
+      try {
+        return await startAll();
+      } finally {
+        binaryRollbackInFlight = false;
       }
     }
     throw e;
@@ -1444,7 +796,6 @@ async function stopAll() {
     await gw.stop();
     if (state.gateway === gw) state.gateway = null;
   }
-  await stopEgress();
   if (!state.gateway) state.gatewayHealth = null;
 }
 
@@ -1453,8 +804,8 @@ async function restartAll(carriedAssetChanges) {
   await startAll(carriedAssetChanges);
 }
 
-// Manual binary refresh. Drops the cached release list, restarts everything so
-// prepareAssets() re-checks each file, and reports what changed in /status.
+// Manual binary refresh: re-download and re-verify the pinned opencode2api
+// build, then restart it. The self-update path still only replaces index.js.
 let maintenanceInFlight = false;
 let reloadInFlight = false;
 async function reloadBinaries() {
@@ -1467,14 +818,8 @@ async function reloadBinaries() {
   try {
     log('binary reload requested');
     binaryRollbackInFlight = false;
-    // A manual reload is the way to retry a release that was rolled back.
-    rollbackKeep.clear();
-    // Fetch before stopping anything: a failed download must not take the node
-    // down, and restartAll() stops the gateway before startAll() runs.
+    o2aRollbackKeep = false;
     const prepared = await prepareAssets(true);
-    // Hand the change list to startAll(): the files are already swapped by the
-    // time it runs its own prepare, so without this the rollback stage would
-    // see nothing changed and leave an unhealthy new binary in place.
     await restartAll(prepared.changed);
     log(`binary reload finished: phase=${state.phase} changed=${prepared.changed.join(',') || 'none'}`);
   } catch (e) {
@@ -1487,17 +832,18 @@ async function reloadBinaries() {
 }
 
 async function restartGatewayOnly() {
-  const useProxy = EGRESS_MODE === 'auto' && state.egress.state === 'running';
   if (state.gateway) await state.gateway.stop();
-  startGateway(useProxy);
-  const health = await waitGatewayHealth(120000);
+  await startGateway();
+  const health = await waitGatewayReady(240000);
   if (health) {
     state.gatewayHealth = health;
-    state.runId = health.run_id || state.runId;
-    state.egressIp = health.egress_ip || state.egressIp;
+    state.gatewayVersion = normalizeGatewayVersion(health.version) || state.gatewayVersion;
   }
 }
 
+// Rotate only restarts the gateway: a fresh process re-initializes the
+// in-process WARP pool. No egress swap, no session clearing, no outer 429
+// recovery happens here.
 async function rotate(reason = 'manual') {
   if (state.rotateInFlight) return;
   if (reloadInFlight) {
@@ -1510,26 +856,18 @@ async function rotate(reason = 'manual') {
   }
   state.rotateInFlight = true;
   try {
-    log(`rotate start reason=${reason}`);
-    if (EGRESS_MODE === 'auto') {
-      await rotateEgress(reason);
-      if (!(await verifyEgress(60000))) throw new Error('egress check after rotate failed');
-      state.egressFallbackToDirect = false;
-    }
+    log(`rotate start reason=${reason} (restart opencode2api)`);
     if (state.gateway) await state.gateway.stop();
-    startGateway(EGRESS_MODE === 'auto');
-    const health = await waitGatewayHealth(120000);
-    if (!health) throw new Error('gateway health after rotate timeout');
+    await startGateway();
+    const health = await waitGatewayReady(240000);
+    if (!health) throw new Error('opencode2api /healthz not ready after rotate');
     state.gatewayHealth = health;
-    state.runId = health.run_id || state.runId;
-    state.egressIp = health.egress_ip || state.egress.ip || '';
-    state.up429 = Number((health.stats && health.stats.up429) || 0);
-    state.up429Base = state.up429;
-    state.lastRotateAt = Date.now();
-    log(`rotate done reason=${reason} egress=${state.egress.ip || state.egressIp}`);
+    state.gatewayVersion = normalizeGatewayVersion(health.version) || state.gatewayVersion;
+    const eg = await readEgressFromLog();
+    log(`rotate done reason=${reason} egress=${eg.addr || 'none'}`);
     if (!(await probeChatWithRecovery('rotate'))) {
       state.lastError = 'chat probe after rotate failed';
-      log('rotate: chat probe after rotate failed (rotation itself kept)');
+      log('rotate: chat probe after rotate failed (gateway restart kept)');
     }
   } catch (e) {
     state.lastError = e.message;
@@ -1547,27 +885,29 @@ let egressFails = 0;
 // rather than a healthy idle one. Cheap: no network, no child spawn.
 let heartbeatTimer = null;
 let lastHeartbeatAt = 0;
-function heartbeatLine() {
+async function heartbeatLine() {
   const now = Date.now();
   lastHeartbeatAt = now;
   const up = Math.round((now - state.startedAt) / 1000);
-  const since = state.lastRotateAt ? Math.round((now - state.lastRotateAt) / 1000) : -1;
-  log(`heartbeat phase=${state.phase} up=${up}s egress=${state.egress.ip || state.egressIp || 'none'}`
-    + ` ip6=${state.egress.ip6 || 'none'} up429=${state.up429} lastRotate=${since < 0 ? 'never' : since + 's ago'}`);
+  const eg = await readEgressFromLog();
+  log(`heartbeat phase=${state.phase} up=${up}s gateway=${state.gatewayVersion || 'opencode2api'} `
+    + `egress=${eg.addr || 'none'} run=${state.runId || 'none'}`);
 }
 
 function startHeartbeat() {
   if (heartbeatTimer || HEARTBEAT_SEC <= 0) return;
   // One line immediately so the log proves liveness from the very first second
   // instead of staying silent for the whole first interval.
-  heartbeatLine();
+  heartbeatLine().catch(() => {});
   heartbeatTimer = setInterval(() => {
     if (Date.now() - lastHeartbeatAt < HEARTBEAT_SEC * 1000) return;
-    heartbeatLine();
+    heartbeatLine().catch(() => {});
   }, Math.min(60000, HEARTBEAT_SEC * 1000));
   if (heartbeatTimer.unref) heartbeatTimer.unref();
 }
 
+// The watchdog only keeps the gateway process alive and records a periodic
+// probe. It never rotates WARP or reacts to a 429: those are opencode2api's.
 function startWatchdog() {
   if (watchdogTimer) return;
   watchdogTimer = setInterval(async () => {
@@ -1579,55 +919,28 @@ function startWatchdog() {
     }
     if (state.phase !== 'running') return;
 
-    const h = await httpGetJson(ZEN_PORT, '/health', 5000).catch(() => null);
-    if (!h || h.status !== 200 || !h.json) {
+    if (!state.gateway || !state.gateway.alive) {
       gwFails++;
-      log(`watchdog: gateway health fail ${gwFails}/3`);
+      log(`watchdog: gateway process missing ${gwFails}/3`);
+      if (gwFails >= 3) {
+        gwFails = 0;
+        await restartGatewayOnly();
+      }
+      return;
+    }
+
+    const h = await gatewayHealth();
+    if (!h || h.status !== 200) {
+      gwFails++;
+      log(`watchdog: gateway /healthz fail ${gwFails}/3`);
       if (gwFails >= 3) {
         gwFails = 0;
         await restartGatewayOnly();
       }
     } else {
       gwFails = 0;
-      state.gatewayHealth = h.json;
-      state.runId = h.json.run_id || state.runId;
-      state.egressIp = h.json.egress_ip || state.egressIp;
-      const up429 = Number((h.json.stats && h.json.stats.up429) || 0);
-      state.up429 = up429;
-      if (ROTATE_429_THRESHOLD > 0 && up429 - state.up429Base >= ROTATE_429_THRESHOLD) {
-        const age = Date.now() - (state.startedAtGateway || 0);
-        if (ROTATE_429_GRACE_SEC > 0 && age < ROTATE_429_GRACE_SEC * 1000) {
-          state.up429Base = up429;
-          log(`watchdog: ignoring 429 during ${ROTATE_429_GRACE_SEC}s startup grace (${up429})`);
-        } else {
-          log(`watchdog: up429 ${state.up429Base} -> ${up429} (threshold ${ROTATE_429_THRESHOLD}), rotating`);
-          await rotate('429');
-        }
-      }
-    }
-
-    if (EGRESS_MODE === 'auto' && state.egress.state === 'running' && Date.now() - state.lastEgressCheck >= PROBE_INTERVAL_SEC * 1000) {
-      const ok = await verifyEgress();
-      if (!ok) {
-        egressFails++;
-        log(`watchdog: egress fail ${egressFails}/${ROTATE_EGRESS_FAILS}`);
-        if (egressFails >= ROTATE_EGRESS_FAILS) {
-          egressFails = 0;
-          await rotate('egress');
-        }
-      } else {
-        egressFails = 0;
-      }
-    }
-
-    if (ROTATE_INTERVAL_SEC > 0 && state.lastRotateAt && Date.now() - state.lastRotateAt >= ROTATE_INTERVAL_SEC * 1000) {
-      log(`watchdog: rotate interval ${ROTATE_INTERVAL_SEC}s reached, rotating`);
-      await rotate('interval');
-    }
-
-    if (MAX_RUN_SEC > 0 && state.startedAtGateway && Date.now() - state.startedAtGateway > MAX_RUN_SEC * 1000) {
-      log('watchdog: max run reached, rotating');
-      await rotate('maxrun');
+      state.gatewayHealth = h.json || { status: 'ready' };
+      state.gatewayVersion = (h.json && h.json.version) || state.gatewayVersion;
     }
 
     if (PROBE_CHAT_INTERVAL_SEC > 0 && state.phase === 'running'
@@ -1693,6 +1006,10 @@ function manifest() {
     update: { protocol: '1', maxBytes: UPDATE_MAX_BYTES, restartModes: ['exec', 'exit', 'crash'] },
     healthPath: '/health',
     dataPath: '/v1',
+    engine: 'opencode2api',
+    gatewayVersion: state.gatewayVersion || OPCODE2API_VERSION,
+    anonymous: true,
+    warp: 'builtin',
     probe: state.lastProbe || null,
     probeChatIntervalSec: PROBE_CHAT_INTERVAL_SEC,
     egressProbeIntervalSec: PROBE_INTERVAL_SEC,
@@ -1735,7 +1052,7 @@ function procSelfInfo() {
 function memInfo() {
   const mu = process.memoryUsage();
   const children = {};
-  for (const [name, child] of Object.entries({ gateway: state.gateway, egress: state.singbox })) {
+  for (const [name, child] of Object.entries({ gateway: state.gateway })) {
     if (child && child.proc && child.proc.pid) children[name] = readRssBytes(child.proc.pid);
   }
   return {
@@ -1750,26 +1067,27 @@ function memInfo() {
 }
 
 async function status() {
-  let gateway = null;
-  try {
-    const r = await httpGetJson(ZEN_PORT, '/health', 3000);
-    if (r.status === 200) gateway = r.json;
-  } catch {}
+  const h = await gatewayHealth().catch(() => null);
+  const gateway = h && h.status === 200 ? h.json : null;
+  const eg = await readEgressFromLog();
   return {
     state: state.phase,
     pid: state.gateway ? state.gateway.pid : 0,
     uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
     runId: state.runId || '',
-    egressIp: state.egressIp || state.egress.ip || '',
+    egressIp: eg.ip || '',
+    egressIp6: eg.ip6 || '',
+    egress: {
+      source: 'opencode2api-log',
+      stack: eg.stack || '',
+      exit: eg.exit || '',
+      addr: eg.addr || '',
+    },
     templateType: TEMPLATE,
     version: VERSION,
+    engine: 'opencode2api',
+    gatewayVersion: state.gatewayVersion || '',
     lastError: state.lastError,
-    rotate: {
-      on429Threshold: ROTATE_429_THRESHOLD,
-      egressFails: ROTATE_EGRESS_FAILS,
-      intervalSec: ROTATE_INTERVAL_SEC,
-      lastAt: state.lastRotateAt ? new Date(state.lastRotateAt).toISOString() : '',
-    },
     logs: {
       lastSweepAt: lastLogSweepAt ? new Date(lastLogSweepAt).toISOString() : '',
       sweepIntervalSec: LOG_SWEEP_INTERVAL_SEC,
@@ -1782,11 +1100,11 @@ async function status() {
       file: ENV_FILE ? ENV_FILE.file : '',
       keys: ENV_FILE ? ENV_FILE.keys : [],
       configEnvExists: fs.existsSync(path.join(LOG_DIR, 'config.env')),
+      gatewayConfig: OPCODE2API_CONFIG,
     },
-    egress: state.egress,
     update: state.lastBinaryUpdate || null,
     lastBinaryCheck: state.lastBinaryCheck || null,
-    binaries: await binariesState(),
+    binaries: await opencode2apiAssetState(),
     probe: state.lastProbe || null,
   };
 }
@@ -1869,20 +1187,14 @@ async function handleControl(req, res, u) {
     if (req.method === 'POST' && p === '/apply') {
       const body = await readJson(req);
       if (!body || typeof body !== 'object') return json(res, 400, { error: 'bad json' });
-      if (body.MAX_RUN_SEC != null) MAX_RUN_SEC = Number(body.MAX_RUN_SEC) || 0;
       if (body.PROBE_INTERVAL_SEC != null) PROBE_INTERVAL_SEC = Math.max(30, Number(body.PROBE_INTERVAL_SEC) || 300);
-      if (body.ROTATE_429_THRESHOLD != null) ROTATE_429_THRESHOLD = Math.max(0, Number(body.ROTATE_429_THRESHOLD) || 0);
-      if (body.ROTATE_EGRESS_FAILS != null) ROTATE_EGRESS_FAILS = Math.max(1, Number(body.ROTATE_EGRESS_FAILS) || 3);
-      if (body.ROTATE_INTERVAL_SEC != null) ROTATE_INTERVAL_SEC = Math.max(0, Number(body.ROTATE_INTERVAL_SEC) || 0);
-      if (body.ALLOW_DIRECT_FALLBACK != null) ALLOW_DIRECT_FALLBACK = !!body.ALLOW_DIRECT_FALLBACK;
+      if (body.PROBE_CHAT_INTERVAL_SEC != null) PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(body.PROBE_CHAT_INTERVAL_SEC) || 0);
+      if (body.BOOT_PROBE_TRIES != null) BOOT_PROBE_TRIES = Math.max(0, Number(body.BOOT_PROBE_TRIES) || 0);
       return json(res, 202, {
         ok: true,
-        maxRunSec: MAX_RUN_SEC,
         probeIntervalSec: PROBE_INTERVAL_SEC,
-        rotate429Threshold: ROTATE_429_THRESHOLD,
-        rotateEgressFails: ROTATE_EGRESS_FAILS,
-        rotateIntervalSec: ROTATE_INTERVAL_SEC,
-        allowDirectFallback: ALLOW_DIRECT_FALLBACK,
+        probeChatIntervalSec: PROBE_CHAT_INTERVAL_SEC,
+        bootProbeTries: BOOT_PROBE_TRIES,
       });
     }
     json(res, 404, { error: 'not found' });
@@ -1901,6 +1213,10 @@ function proxyToGateway(req, res, timeoutMs) {
     delete headers[h];
   }
   headers.host = `127.0.0.1:${ZEN_PORT}`;
+  // The node keeps its public contract (clients may omit a key); the gateway
+  // only ever sees its local key, and a client-supplied header is overridden.
+  headers.authorization = `Bearer ${LOCAL_KEY}`;
+  delete headers['x-api-key'];
   const p = http.request({
     host: '127.0.0.1',
     port: ZEN_PORT,
@@ -1950,9 +1266,10 @@ async function tick(){
     el.innerHTML=
       '<div class="row"><span class="k">health</span><code>'+h.status+'</code></div>'+
       '<div class="row"><span class="k">run_id</span><code>'+(j.run_id||'')+'</code></div>'+
-      '<div class="row"><span class="k">egress_ip</span><code>'+(j.egress_ip||'')+'</code></div>'+
-      '<div class="row"><span class="k">uptime</span><code>'+(j.uptime_sec||0)+'s</code></div>'+
-      '<div class="row"><span class="k">up429</span><code>'+((j.stats&&j.stats.up429)||0)+'</code></div>';
+      '<div class="row"><span class="k">egress_ip</span><code>'+(j.egress_ip||j.egress_ip6||'')+'</code></div>'+
+      '<div class="row"><span class="k">gateway</span><code>'+((j.gateway&&j.gateway.version)||'')+'</code></div>'+
+      '<div class="row"><span class="k">probe</span><code>'+((j.probe&&j.probe.ok)?'ok':((j.probe&&j.probe.status)||'n/a'))+'</code></div>'+
+      '<div class="row"><span class="k">uptime</span><code>'+(j.uptime_sec||0)+'s</code></div>';
   }catch(e){el.textContent='health unavailable: '+e.message;}
 }
 tick();setInterval(tick,5000);
@@ -1960,12 +1277,43 @@ tick();setInterval(tick,5000);
 </main></body></html>`);
 }
 
+async function healthHandler(req, res) {
+  const h = await gatewayHealth().catch(() => null);
+  const alive = !!(state.gateway && state.gateway.alive);
+  const ready = !!(alive && h && h.status === 200);
+  const eg = await readEgressFromLog();
+  const body = {
+    ok: ready,
+    status: ready ? 'ready' : (state.phase === 'running' ? 'starting' : state.phase),
+    ready,
+    run_id: state.runId || '',
+    egress_ip: eg.ip || null,
+    egress_ip6: eg.ip6 || null,
+    egress: {
+      source: 'opencode2api-log',
+      stack: eg.stack || '',
+      exit: eg.exit || '',
+      addr: eg.addr || null,
+    },
+    gateway: {
+      name: 'opencode2api',
+      version: state.gatewayVersion || OPCODE2API_VERSION,
+      healthz: h ? h.json : null,
+    },
+    probe: state.lastProbe || null,
+    uptime_sec: Math.round((Date.now() - state.startedAt) / 1000),
+    template: TEMPLATE,
+    version: VERSION,
+  };
+  json(res, ready ? 200 : 503, body);
+}
+
 const server = http.createServer((req, res) => {
   learnHost(req);
   let u;
   try { u = new URL(req.url, 'http://localhost'); } catch { json(res, 400, { error: 'bad url' }); return; }
   if (u.pathname === '/healthz') {
-    json(res, 200, { ok: true, state: state.phase });
+    json(res, 200, { ok: true, state: state.phase, version: VERSION });
     return;
   }
   if (u.pathname.startsWith('/_zen/node/v1/')) {
@@ -1977,7 +1325,10 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (u.pathname === '/health') {
-    proxyToGateway(req, res, 5000);
+    healthHandler(req, res).catch((e) => {
+      if (!res.headersSent) json(res, 503, { ok: false, error: e.message });
+      else res.destroy();
+    });
     return;
   }
   if (u.pathname === '/v1' || u.pathname.startsWith('/v1/')) {
@@ -2006,7 +1357,6 @@ function recordExit(signal, code) {
       at: new Date().toISOString(),
       uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
       phase: state.phase,
-      egress: state.egress.ip || state.egressIp || '',
     }, null, 2));
   } catch {}
 }
@@ -2050,9 +1400,432 @@ process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
 
 reportPreviousExit();
 
+// ---- opencode2api v1.5.2 gateway (anonymous + builtin WARP) --------------
+//
+// C plan: the gateway itself owns anonymous upstream access and an in-process
+// Cloudflare WARP tunnel. No wgcf/sing-box/wireproxy is downloaded or started,
+// and the node never rotates egress or resets a gateway session from outside:
+// 429s are recorded, and WARP exit retries stay inside opencode2api.
+
+const OPCODE2API_VERSION = 'v1.5.2';
+const OPCODE2API_NAME = 'opencode2api';
+const OPCODE2API_TAR_URL = String(
+  env.OPENCODE2API_TARBALL_URL
+  || 'https://github.com/jasonxu114514/opencode2api/releases/download/v1.5.2/opencode2api_v1.5.2_linux_amd64.tar.gz',
+).trim();
+const OPCODE2API_TAR_SHA256 = String(
+  env.OPENCODE2API_TAR_SHA256 || 'f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5b96c1744',
+).toLowerCase();
+const OPCODE2API_SHA256 = String(
+  env.OPENCODE2API_SHA256 || '148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e',
+).toLowerCase();
+const OPCODE2API_SIZE = Number(env.OPENCODE2API_SIZE || 13918392);
+// Production override: a raw binary mirror URL plus OPENCODE2API_SHA256.
+const OPCODE2API_URL = String(env.OPENCODE2API_URL || '').trim();
+// vpngate experiment: the default anonymous source returns
+// `429 Free usage limit reached`; https://opencode.ai/zen still accepts the
+// anonymous `Bearer public` lane. Keep it configurable for later upstreams.
+const OPCODE2API_ANON_UPSTREAM = String(
+  env.OPENCODE2API_ANON_UPSTREAM || 'https://opencode.ai/zen',
+).trim();
+const OPCODE2API_TAR_MEMBER = 'opencode2api_v1.5.2_linux_amd64/opencode2api';
+
+const OPCODE2API_BIN = path.join(ASSET_DIR, OPCODE2API_NAME);
+const OPCODE2API_CONFIG = path.join(LOG_DIR, 'opencode2api.json');
+// opencode2api validates and rewrites its config (dropping default-valued
+// fields). Keep the exact requested C-plan config next to it as evidence.
+const OPCODE2API_REQUESTED = path.join(LOG_DIR, 'opencode2api.requested.json');
+const OPCODE2API_KEY_FILE = path.join(LOG_DIR, 'opencode2api.key');
+const OPCODE2API_LOG = path.join(LOG_DIR, 'opencode2api.log');
+const OPCODE2API_STDOUT_LOG = path.join(LOG_DIR, 'opencode2api.stdout.log');
+
+let LOCAL_KEY = '';
+let o2aRollbackKeep = false;
+
+async function ensureLocalKey() {
+  if (LOCAL_KEY) return LOCAL_KEY;
+  try {
+    const raw = (await fsp.readFile(OPCODE2API_KEY_FILE, 'utf8')).trim();
+    if (/^[A-Za-z0-9._-]{16,256}$/.test(raw)) {
+      LOCAL_KEY = raw;
+      return LOCAL_KEY;
+    }
+  } catch {}
+  LOCAL_KEY = crypto.randomBytes(24).toString('base64url');
+  await fsp.writeFile(OPCODE2API_KEY_FILE, LOCAL_KEY + '\n', { mode: 0o600 });
+  log('generated a local opencode2api server key');
+  return LOCAL_KEY;
+}
+
+// The gateway config is generated on every start so the C-plan invariants can
+// never drift: anonymous only, builtin WARP, no direct fallback, no WebUI.
+function buildGatewayConfig(localKey) {
+  if (!/^https?:\/\//.test(OPCODE2API_ANON_UPSTREAM)) {
+    throw new Error('OPENCODE2API_ANON_UPSTREAM must be an http(s) URL');
+  }
+  return {
+    listen: `127.0.0.1:${ZEN_PORT}`,
+    server_keys: [localKey],
+    zen_keys: [],
+    go_keys: [],
+    anonymous: true,
+    keys_direct: false,
+    warp: {
+      enabled: true,
+      proxy_fallback: false,
+      pool_size: 4,
+      stack: 'ipv6',
+      source_ipv6: '',
+    },
+    proxies: ['direct'],
+    proxyfile: '',
+    upstream: {
+      zen: 'https://opencode.ai/zen',
+      go: 'https://opencode.ai/zen/go',
+      anonymous: OPCODE2API_ANON_UPSTREAM,
+      prompt_environment: {},
+    },
+    retry: {
+      max_attempts: 3,
+      timeout_seconds: 300,
+      stream_resume_enabled: false,
+      stream_resume_max_attempts: 1,
+      stream_resume_timeout: 60,
+    },
+    models: {
+      refresh_seconds: 300,
+      protocols: {},
+      aliases: {},
+      strip_free_suffix: false,
+      free_only: true,
+      active_probes: false,
+    },
+    performance: {
+      max_idle_conns: 2048,
+      max_idle_conns_per_host: 256,
+      max_conns_per_host: 0,
+      idle_conn_timeout_seconds: 120,
+      connect_timeout_seconds: 5,
+      failure_cooldown_seconds: 15,
+      attempt_timeout_seconds: 0,
+      first_event_timeout_seconds: 0,
+      max_anonymous_exits: 8,
+      free_tier_block_seconds: 60,
+    },
+    logging: {
+      level: 'info',
+      ring_size: 4000,
+      file_path: OPCODE2API_LOG,
+      dump_request_bodies: false,
+    },
+    webui: {
+      enabled: false,
+      listen: '127.0.0.1:18098',
+      username: 'admin',
+      password: 'builtin-warp-experiment-not-used',
+      session_ttl_minutes: 60,
+    },
+    prefer: 'go',
+    reasoning: {
+      effort: 'high',
+      effort_by_model: {},
+    },
+    rotation: {
+      sota: {
+        alias: 'sota',
+        order: ['deepseek-v4.1-flash', 'glm-5.3', 'grok-4.6', 'kimi-k3', 'qwen3.8-max'],
+      },
+      sweet: {
+        alias: 'sweet',
+        order: [],
+      },
+      first_output_seconds: 30,
+    },
+  };
+}
+
+async function prepareGatewayConfig() {
+  const localKey = await ensureLocalKey();
+  const body = JSON.stringify(buildGatewayConfig(localKey), null, 2) + '\n';
+  await fsp.writeFile(OPCODE2API_CONFIG, body, { mode: 0o600 });
+  await fsp.writeFile(OPCODE2API_REQUESTED, body, { mode: 0o600 });
+  return OPCODE2API_CONFIG;
+}
+
+async function findExtractedBinary(dir) {
+  const exact = path.join(dir, OPCODE2API_TAR_MEMBER);
+  if (fs.existsSync(exact)) return exact;
+  const hit = [];
+  const walk = async (d, depth) => {
+    if (depth < 0) return;
+    let names = [];
+    try { names = await fsp.readdir(d); } catch { return; }
+    for (const n of names) {
+      const p = path.join(d, n);
+      let st;
+      try { st = await fsp.stat(p); } catch { continue; }
+      if (st.isFile() && n === OPCODE2API_NAME) hit.push(p);
+      else if (st.isDirectory()) await walk(p, depth - 1);
+    }
+  };
+  await walk(dir, 3);
+  return hit[0] || '';
+}
+
+async function verifyGatewayBinary(file) {
+  const st = await fsp.stat(file);
+  if (st.size !== OPCODE2API_SIZE) {
+    throw new Error(`opencode2api size mismatch: got ${st.size} want ${OPCODE2API_SIZE}`);
+  }
+  const got = await sha256File(file);
+  if (got !== OPCODE2API_SHA256) {
+    throw new Error(`opencode2api sha256 mismatch: got ${got} want ${OPCODE2API_SHA256}`);
+  }
+  return got;
+}
+
+async function installGatewayBinary(tmp) {
+  const sha = await verifyGatewayBinary(tmp);
+  if (fs.existsSync(OPCODE2API_BIN)) {
+    const cur = await sha256File(OPCODE2API_BIN);
+    if (cur === sha) {
+      await fsp.rm(tmp, { force: true });
+      try { fs.chmodSync(OPCODE2API_BIN, 0o755); } catch {}
+      return OPCODE2API_BIN;
+    }
+    try { fs.copyFileSync(OPCODE2API_BIN, `${OPCODE2API_BIN}.bak`); } catch (e) {
+      log('backup opencode2api failed:', e.message);
+    }
+  }
+  fs.mkdirSync(ASSET_DIR, { recursive: true });
+  try {
+    await fsp.rename(tmp, OPCODE2API_BIN);
+  } catch {
+    await fsp.copyFile(tmp, OPCODE2API_BIN);
+    await fsp.rm(tmp, { force: true });
+  }
+  fs.chmodSync(OPCODE2API_BIN, 0o755);
+  log(`asset opencode2api ready (${OPCODE2API_SIZE} bytes sha=${sha.slice(0, 12)})`);
+  return OPCODE2API_BIN;
+}
+
+async function ensureTemplateAssets(refresh = false) {
+  if (o2aRollbackKeep && fs.existsSync(OPCODE2API_BIN)) {
+    try { fs.chmodSync(OPCODE2API_BIN, 0o755); } catch {}
+    return;
+  }
+  if (fs.existsSync(OPCODE2API_BIN) && !refresh) {
+    try {
+      await verifyGatewayBinary(OPCODE2API_BIN);
+      try { fs.chmodSync(OPCODE2API_BIN, 0o755); } catch {}
+      return;
+    } catch (e) {
+      log(`existing opencode2api is not the pinned build: ${e.message}`);
+    }
+  }
+
+  const tmpRaw = `${OPCODE2API_BIN}.new-${process.pid}-${Date.now()}`;
+  if (OPCODE2API_URL) {
+    log(`downloading opencode2api raw mirror ${OPCODE2API_URL}`);
+    await downloadToFile(OPCODE2API_URL, tmpRaw, OPCODE2API_SHA256, true);
+    await installGatewayBinary(tmpRaw);
+    return;
+  }
+
+  const tarPath = path.join(LOG_DIR, `.opencode2api-${process.pid}.tar.gz`);
+  const extractDir = path.join(LOG_DIR, `.opencode2api-extract-${process.pid}`);
+  try {
+    log(`downloading opencode2api ${OPCODE2API_VERSION} ${OPCODE2API_TAR_URL}`);
+    await downloadToFile(OPCODE2API_TAR_URL, tarPath, OPCODE2API_TAR_SHA256, false);
+    await fsp.rm(extractDir, { recursive: true, force: true });
+    await fsp.mkdir(extractDir, { recursive: true });
+    const code = await runCommand('tar', ['-xzf', tarPath, '-C', extractDir], {
+      cwd: LOG_DIR,
+      logFile: path.join(LOG_DIR, 'opencode2api-extract.log'),
+      timeoutMs: 120000,
+    });
+    if (code !== 0) throw new Error(`tar extract exited ${code}`);
+    const bin = await findExtractedBinary(extractDir);
+    if (!bin) throw new Error('opencode2api binary not found in tarball');
+    await fsp.copyFile(bin, tmpRaw);
+    await installGatewayBinary(tmpRaw);
+  } finally {
+    await fsp.rm(tmpRaw, { force: true }).catch(() => {});
+    await fsp.rm(tarPath, { force: true }).catch(() => {});
+    await fsp.rm(extractDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function rollbackGatewayAsset() {
+  const bak = `${OPCODE2API_BIN}.bak`;
+  if (!fs.existsSync(bak)) return false;
+  try {
+    fs.rmSync(OPCODE2API_BIN, { force: true });
+    fs.renameSync(bak, OPCODE2API_BIN);
+    fs.chmodSync(OPCODE2API_BIN, 0o755);
+    o2aRollbackKeep = true;
+    log('restored opencode2api from .bak after a failed start');
+    return true;
+  } catch (e) {
+    log('restore opencode2api failed:', e.message);
+    return false;
+  }
+}
+
+async function opencode2apiAssetState() {
+  const out = {};
+  try {
+    if (fs.existsSync(OPCODE2API_BIN)) {
+      const st = fs.statSync(OPCODE2API_BIN);
+      out[OPCODE2API_NAME] = {
+        exists: true,
+        size: st.size,
+        expectedSize: OPCODE2API_SIZE,
+        mtime: st.mtime.toISOString(),
+        sha256: await sha256FileCached(OPCODE2API_BIN),
+        expectedSha256: OPCODE2API_SHA256,
+        backup: fs.existsSync(`${OPCODE2API_BIN}.bak`),
+      };
+    } else {
+      out[OPCODE2API_NAME] = { exists: false, expectedSize: OPCODE2API_SIZE };
+    }
+  } catch (e) {
+    out[OPCODE2API_NAME] = { exists: false, error: e.message };
+  }
+  return out;
+}
+
+async function startGateway() {
+  await prepareGatewayConfig();
+  try { fs.chmodSync(OPCODE2API_BIN, 0o755); } catch {}
+  const gatewayEnv = { ...process.env };
+  for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']) {
+    delete gatewayEnv[k];
+  }
+  gatewayEnv.NO_PROXY = '127.0.0.1,localhost';
+  gatewayEnv.no_proxy = '127.0.0.1,localhost';
+  state.runId = crypto.randomUUID();
+  state.gatewayVersion = OPCODE2API_VERSION;
+  state.gatewayReadyAt = 0;
+  state.gateway = new Child(OPCODE2API_NAME, OPCODE2API_BIN, ['-config', OPCODE2API_CONFIG], {
+    logFile: OPCODE2API_STDOUT_LOG,
+    cwd: LOG_DIR,
+    env: gatewayEnv,
+  });
+  state.gateway.start();
+  state.startedAtGateway = Date.now();
+}
+
+function normalizeGatewayVersion(value) {
+  const s = String(value || '').trim();
+  if (!s) return '';
+  return s.startsWith('v') ? s : `v${s}`;
+}
+
+async function gatewayHealth() {  if (!state.gateway || !state.gateway.alive) return null;
+  try {
+    const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+    return { status: r.status, json: r.json, body: r.body };
+  } catch {
+    return null;
+  }
+}
+
+async function waitGatewayReady(timeoutMs = 180000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = 'no attempt';
+  while (Date.now() < deadline) {
+    if (state.gateway && state.gateway.exited) {
+      log('opencode2api exited before becoming ready');
+      return null;
+    }
+    try {
+      const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+      last = `http ${r.status} ${String(r.body || '').slice(0, 120)}`;
+      if (r.status === 200) {
+        state.gatewayReadyAt = Date.now();
+        log(`opencode2api /healthz ready (${r.body ? r.body.slice(0, 120) : 'ok'})`);
+        return r.json || { status: 'ready' };
+      }
+    } catch (e) {
+      last = e.message;
+    }
+    await sleep(1000);
+  }
+  log(`opencode2api /healthz timeout: ${last}`);
+  return null;
+}
+
+// opencode2api /healthz does not expose the WARP exit. The gateway logs
+// `OpenCode WARP/ipv6 egress <name> ready at <addr>`; the latest one is the
+// live egress. A missing line means null, never the host's own address.
+const EGRESS_LINE_RE = /OpenCode WARP\/([A-Za-z0-9._-]+) egress ([^\s"]+) ready at ([0-9A-Fa-f:.]+)/g;
+let egressCache = { sig: '', value: null };
+
+async function readTailText(file, maxBytes = 262144) {
+  try {
+    const st = await fsp.stat(file);
+    if (!st.isFile() || st.size <= 0) return '';
+    const start = Math.max(0, st.size - maxBytes);
+    const len = st.size - start;
+    const fd = await fsp.open(file, 'r');
+    try {
+      const buf = Buffer.alloc(len);
+      await fd.read(buf, 0, len, start);
+      return buf.toString('utf8');
+    } finally {
+      await fd.close();
+    }
+  } catch {
+    return '';
+  }
+}
+
+async function fileSignature(file) {
+  try {
+    const st = await fsp.stat(file);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '0';
+  }
+}
+
+async function readEgressFromLog() {
+  const files = [
+    `${OPCODE2API_LOG}.1`,
+    OPCODE2API_LOG,
+    `${OPCODE2API_STDOUT_LOG}.1`,
+    OPCODE2API_STDOUT_LOG,
+  ];
+  const sig = (await Promise.all(files.map(fileSignature))).join('|');
+  if (egressCache.sig === sig && egressCache.value) return egressCache.value;
+  let last = null;
+  for (const f of files) {
+    const text = await readTailText(f);
+    if (!text) continue;
+    EGRESS_LINE_RE.lastIndex = 0;
+    let m;
+    while ((m = EGRESS_LINE_RE.exec(text))) {
+      last = { stack: m[1], exit: m[2], addr: m[3] };
+    }
+  }
+  const value = last
+    ? {
+      ip: last.addr.includes(':') ? '' : last.addr,
+      ip6: last.addr.includes(':') ? last.addr : '',
+      stack: last.stack,
+      exit: last.exit,
+      addr: last.addr,
+    }
+    : { ip: '', ip6: '', stack: '', exit: '', addr: '' };
+  egressCache = { sig, value };
+  return value;
+}
+
+
 server.listen(PORT, '0.0.0.0', () => {
   if (ENV_FILE) log(`config file: ${ENV_FILE.file} (${ENV_FILE.applied} value(s) applied from ${ENV_FILE.keys.length} key(s))`);
-  log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);
+  log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} gateway=opencode2api zen=${ZEN_PORT}`);
   if (!PUBLIC_URL) log('PUBLIC_URL not detected; set it for console node registration');
   startWatchdog();
   startLogSweeper();
@@ -2307,168 +2080,6 @@ async function handleRollback(req, res) {
   }
 }
 
-
-// ---- wireproxy (userspace WireGuard) bootstrap -------------------------
-
-let WGCF_PATH = env.WGCF_PATH ? path.resolve(env.WGCF_PATH) : path.join(ASSET_DIR, 'wgcf');
-
-async function ensureTemplateAssets() {
-  WIREPROXY_PATH = await ensureAsset('wireproxy', `${ASSETS_BASE_URL}/wireproxy`, true);
-  WGCF_PATH = await ensureAsset('wgcf', `${ASSETS_BASE_URL}/wgcf`, true);
-}
-
-function buildWireproxyConfig(profileText) {
-  const lines = String(profileText).split(/\r?\n/);
-  const out = [];
-  const endpoint = env.WARP_ENDPOINT || '162.159.192.1:2408';
-  let section = '';
-  let hasKeepalive = false;
-  let hasAllowed = false;
-
-  for (const raw of lines) {
-    const line = raw.trim();
-    const sec = line.match(/^\[(.+)\]$/);
-    if (sec) {
-      if (section === '[peer]' && !hasKeepalive) out.push('PersistentKeepalive = 25');
-      section = `[${sec[1].trim().toLowerCase()}]`;
-      hasKeepalive = false;
-      hasAllowed = false;
-      out.push(`[${sec[1].trim()}]`);
-      continue;
-    }
-    if (!line || line.startsWith('#') || line.startsWith(';')) {
-      out.push(raw);
-      continue;
-    }
-    const idx = line.indexOf('=');
-    if (idx < 0) {
-      out.push(raw);
-      continue;
-    }
-    const key = line.slice(0, idx).trim().toLowerCase();
-    const value = line.slice(idx + 1).trim();
-
-    if (section === '[interface]') {
-      if (key === 'address') {
-        const addrs = value.split(',').map((s) => s.trim()).filter(Boolean);
-        const v4 = addrs.find((s) => s.includes('.') && !s.includes(':'));
-        const v6 = addrs.find((s) => s.includes(':'));
-        if (!v4 && !v6) throw new Error('wgcf profile has no Address');
-        if (v4) out.push(`Address = ${v4}`);
-        if (v6) out.push(`Address = ${v6}`);
-        continue;
-      }
-      if (key === 'dns') {
-        out.push(`DNS = ${env.WARP_DNS || '1.1.1.1'}`);
-        continue;
-      }
-    }
-
-    if (section === '[peer]') {
-      if (key === 'endpoint') {
-        out.push(`Endpoint = ${endpoint}`);
-        continue;
-      }
-      if (key === 'allowedips') {
-        out.push('AllowedIPs = 0.0.0.0/0, ::/0');
-        hasAllowed = true;
-        continue;
-      }
-      if (key === 'persistentkeepalive') {
-        hasKeepalive = true;
-      }
-    }
-
-    out.push(raw);
-  }
-
-  if (section === '[peer]') {
-    if (!hasAllowed) out.push('AllowedIPs = 0.0.0.0/0, ::/0');
-    if (!hasKeepalive) out.push('PersistentKeepalive = 25');
-  }
-
-  // wireproxy parses Address with `strings.Split(value, ",")` but go-ini
-  // shadows repeated keys, so `Key.String()` returns only one of two separate
-  // `Address =` lines. Merging them into one comma-separated line is the only
-  // way the userspace netstack gets both the v4 and the v6 address (and thus
-  // working IPv6 egress).
-  const merged = [];
-  let addrBuf = [];
-  for (const l of out) {
-    const m = /^Address\s*=\s*(.+)$/i.exec(l);
-    if (m) {
-      addrBuf.push(m[1].trim());
-      continue;
-    }
-    if (addrBuf.length) {
-      merged.push(`Address = ${addrBuf.join(', ')}`);
-      addrBuf = [];
-    }
-    merged.push(l);
-  }
-  if (addrBuf.length) merged.push(`Address = ${addrBuf.join(', ')}`);
-
-  return `${merged.join('\n').trimEnd()}\n\n[Resolve]
-ResolveStrategy = ${env.WARP_RESOLVE_STRATEGY || 'ipv6'}
-
-[http]\nBindAddress = 127.0.0.1:${EGRESS_PORT}\n`;
-}
-
-async function prepareWireproxy() {
-  await ensureTemplateAssets();
-
-  const account = path.join(LOG_DIR, 'wgcf-account.toml');
-  const profile = path.join(LOG_DIR, 'wgcf-profile.conf');
-  const cfg = path.join(LOG_DIR, 'wireproxy.conf');
-  await fsp.rm(account, { force: true });
-  await fsp.rm(profile, { force: true });
-  await fsp.rm(cfg, { force: true });
-
-  let code = await runCommand(WGCF_PATH, ['register', '--accept-tos'], {
-    cwd: LOG_DIR,
-    logFile: path.join(LOG_DIR, 'wgcf.log'),
-    timeoutMs: 120000,
-  });
-  if (code !== 0) throw new Error(`wgcf register exited ${code}`);
-
-  code = await runCommand(WGCF_PATH, ['generate'], {
-    cwd: LOG_DIR,
-    logFile: path.join(LOG_DIR, 'wgcf.log'),
-    timeoutMs: 60000,
-  });
-  if (code !== 0) throw new Error(`wgcf generate exited ${code}`);
-
-  const profileText = await fsp.readFile(profile, 'utf8');
-  const config = buildWireproxyConfig(profileText);
-  await fsp.writeFile(cfg, config, { mode: 0o600 });
-
-  code = await runCommand(WIREPROXY_PATH, ['-n', '-c', cfg], {
-    cwd: LOG_DIR,
-    logFile: path.join(LOG_DIR, 'wireproxy-configtest.log'),
-    timeoutMs: 30000,
-  });
-  if (code !== 0) throw new Error(`wireproxy configtest exited ${code}`);
-
-  log('WARP wireproxy config generated');
-}
-
-async function bootstrapEgress() {
-  await prepareWireproxy();
-  await startWireproxy();
-  if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('wireproxy did not listen');
-  if (!(await verifyEgress(60000))) throw new Error('egress check failed');
-}
-
-async function rotateEgress() {
-  await prepareWireproxy();
-  if (state.singbox) {
-    await state.singbox.stop();
-    state.singbox = null;
-  }
-  await sleep(2000);
-  await startWireproxy();
-  if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('wireproxy did not listen');
-}
 
 'use strict';
 

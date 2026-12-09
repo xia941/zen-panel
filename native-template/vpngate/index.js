@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate
- * Version:  2026.12.08.1
+ * Version:  2026.12.10.3-o2a
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -50,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate';
-const VERSION = '2026.12.08.1';
+const VERSION = '2026.12.10.3-o2a';
 const DEFAULT_NODE_ID = 'vpngate-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
@@ -150,15 +150,11 @@ const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC ||
 // is worth rotating. Anything else (timeout / 5xx / socket error) is usually a
 // cold gateway or a transient blip -- retry the same egress instead of burning
 // a fresh WARP account on every attempt.
-const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
+const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 1));
 const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
 const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
-// How many times a 429 may be answered with a fresh gateway session before the
-// egress is rotated. 429 is a per-session free-quota answer, so rotating first
-// burned a 30-60s pool walk for a condition that a new session clears.
-const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
 // Periodic real-completion probe. 3600 = hourly; 0 disables it.
-const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 3600 : env.PROBE_CHAT_INTERVAL_SEC));
+const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 900 : env.PROBE_CHAT_INTERVAL_SEC));
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
@@ -174,6 +170,10 @@ let SINGBOX_PATH = env.SINGBOX_PATH ? path.resolve(env.SINGBOX_PATH) : path.join
 const LOG_MAX_MB = Number(env.LOG_MAX_MB || 10);
 const LOG_KEEP = Number(env.LOG_KEEP || 3);
 const BOOT_ID = crypto.randomUUID();
+
+// Templates that front a keyed local gateway (opencode2api) set this to
+// `Bearer <local key>`; the data plane then forwards with that key injected.
+let DATA_PLANE_AUTH = '';
 
 // 固定默认管理口令，重启不变；多节点部署用 NODE_TOKEN 环境变量按节点覆盖。
 const DEFAULT_NODE_TOKEN = '3f9a7c1e5b2d8460a1c9e7f3b5d28064e6a4c2f8d1b7e93a';
@@ -529,7 +529,7 @@ function restoreAssetBackup(name) {
 
 async function binariesState() {
   const out = {};
-  for (const name of ['zen-direct', 'sing-box', 'wireproxy', 'wgcf']) {
+  for (const name of ['zen-direct', 'sing-box', 'wireproxy', 'wgcf', 'opencode2api']) {
     const p = path.join(ASSET_DIR, name);
     try {
       if (!fs.existsSync(p)) continue;
@@ -716,7 +716,7 @@ function httpPostJson(port, pathname, body, timeoutMs = 60000) {
       headers: {
         'content-type': 'application/json',
         'content-length': data.length,
-        authorization: 'Bearer public',
+        authorization: DATA_PLANE_AUTH || 'Bearer public',
         'user-agent': `zen-node/${VERSION}`,
       },
       timeout: timeoutMs,
@@ -784,7 +784,6 @@ async function probeChatWithRecovery(context) {
   const periodic = context === 'periodic';
   const tries = periodic ? 1 : Math.max(1, BOOT_PROBE_TRIES);
   try {
-    let sessionResets = 0;
     let rotations = 0;
     let attempt = 0;
     let lastStatus = 0;
@@ -813,18 +812,6 @@ async function probeChatWithRecovery(context) {
         log(`probe (${context}) #${attempt}/${tries} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
       }
       if (periodic || attempt >= tries) break;
-      // A 429 is a per-session answer: clear the session first, and only walk
-      // the egress pool once those resets are spent.
-      if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-        sessionResets++;
-        log(`probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-        try {
-          await resetGatewaySession();
-        } catch (e) {
-          log('probe session reset failed:', (e && e.message) || String(e));
-        }
-        continue;
-      }
       // A direct-fallback node has no egress to rotate; restarting the gateway
       // with proxy=true here would point it at a dead port.
       if (lastStatus === 429 && EGRESS_MODE === 'auto' && state.egress.state === 'running'
@@ -876,6 +863,12 @@ function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
       timeout: timeoutMs,
     });
     req.on('connect', (res, socket) => {
+      // The CONNECT socket can be reset while the caller is still wiring up the
+      // TLS request; an unhandled 'error' here kills the whole node. The request
+      // timeout still fails the check.
+      socket.on('error', () => {
+        try { socket.destroy(); } catch {}
+      });
       if (res.statusCode !== 200) {
         socket.destroy();
         reject(new Error(`CONNECT ${res.statusCode}`));
@@ -893,7 +886,15 @@ function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
   return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
     .then((socket) => new Promise((resolve, reject) => {
       const u = new URL(targetUrl);
-      const req = https.request({
+      let req;
+      // Keep the tunnel socket's error path attached for its whole life: a RST
+      // after the response ended must not become an unhandled 'error'.
+      socket.on('error', (e) => {
+        if (req) {
+          try { req.destroy(e); } catch {}
+        }
+      });
+      req = https.request({
         host: u.hostname,
         port: 443,
         method: 'GET',
@@ -978,6 +979,8 @@ const state = {
   gatewayHealth: null,
   egress: { type: TEMPLATE, state: 'stopped', lastCheck: '', ip: '' },
   runId: '',
+  gatewayRunId: '',
+  gatewayVersion: '',
   egressIp: '',
   up429: 0,
   up429Base: 0,
@@ -1094,44 +1097,6 @@ async function verifyEgress(timeoutMs = 30000) {
   return false;
 }
 
-// Drop the stored gateway session so the next request registers a new one.
-// opencode.ai's free quota is attached to the session, not the exit IP, which is
-// why a 429 survived a full node rotation.
-async function resetGatewaySession() {
-  const p = path.join(LOG_DIR, 'shim_sessions.json');
-  let count = 0;
-  try {
-    const raw = await fsp.readFile(p, 'utf8');
-    const data = JSON.parse(raw);
-    if (data && typeof data === 'object') {
-      const ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
-      count = ids.length;
-      if (ids.length) {
-        // Keep a record: a reused poisoned session must be diagnosable later.
-        try {
-          await fsp.appendFile(
-            path.join(LOG_DIR, 'poison_archive.txt'),
-            `# window ended ${new Date().toISOString()} (${ids.length} ids) [reset]\n${ids.join('\n')}\n`,
-          );
-        } catch {}
-      }
-    }
-  } catch {}
-  await fsp.writeFile(p, '{}');
-  // The gateway keeps the session in memory, so restart it to force a re-register.
-  if (state.gateway && !state.gateway.exited) {
-    try { await state.gateway.stop(); } catch {}
-    state.gateway = null;
-    await sleep(500);
-    // Never point the gateway at a proxy that is not serving: a direct-fallback
-    // node has stopped egress, so it must restart direct.
-    const useProxy = EGRESS_MODE === 'auto' && state.egress && state.egress.state === 'running';
-    startGateway(useProxy);
-  }
-  log(`gateway session reset (${count} dropped)`);
-  return count;
-}
-
 function startGateway(useProxy) {
   try { fs.chmodSync(ZEN_DIRECT_PATH, 0o755); } catch {}
   const gatewayRunId = crypto.randomUUID();
@@ -1139,7 +1104,6 @@ function startGateway(useProxy) {
     ...process.env,
     PORT: String(ZEN_PORT),
     LOG_FILE: path.join(LOG_DIR, 'gateway.log'),
-    SHIM_SESSION_FILE: path.join(LOG_DIR, 'shim_sessions.json'),
     DIRECT_DIAG: '1',
     DIRECT_DEBUG: '0',
     DIRECT_CONCURRENCY: '16',
@@ -1287,7 +1251,6 @@ async function startAll(carriedAssetChanges = []) {
       let bootOk = false;
       let bootFails = 0;
       let bootRotations = 0;
-      let sessionResets = 0;
       let bootAttempt = 0;
       let lastStatus = 0;
       let lastLatencyMs = 0;
@@ -1321,20 +1284,6 @@ async function startAll(carriedAssetChanges = []) {
           log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
         }
         if (attempt >= BOOT_PROBE_TRIES) break;
-        // A 429 is a per-session free-quota answer, so the first reaction must
-        // be a fresh session on the same exit -- not a 30-60s node rotation
-        // that lands on an equally exhausted node. Only rotate once the session
-        // retries are spent.
-        if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-          sessionResets++;
-          log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-          try {
-            await resetGatewaySession();
-          } catch (e) {
-            log('session reset failed:', (e && e.message) || String(e));
-          }
-          continue;
-        }
         const canRotate = lastStatus === 429
           && bootFails >= BOOT_PROBE_ROTATE_MIN
           && bootRotations < BOOT_PROBE_MAX_ROTATE;
@@ -1364,14 +1313,11 @@ async function startAll(carriedAssetChanges = []) {
       }
       if (!bootOk) {
         recordProbe('boot', lastStatus, false, { attempt: bootAttempt, latencyMs: lastLatencyMs, body: lastBody });
-        if (!lastFake) {
-          throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
-        }
-        // A 200 without a completion is reported in /status.probe, but it is not
-        // proof that the data plane is down: some gateways answer the probe with
-        // an error envelope while real requests still work. Start, and let the
-        // probe stay red instead of keeping the node offline.
-        log('boot probe: 200 without a completion; starting anyway (probe.ok=false)');
+        // A failed boot probe is not proof the node is down: upstream 429 or an
+        // error envelope is reported in /status.probe and surfaced to clients,
+        // while the data plane stays reachable. Keep the node running so the
+        // caller sees the real upstream status instead of a dead node.
+        log(`boot probe: no completion (status=${lastStatus}); starting anyway (probe.ok=false)`);
       }
     }
     state.phase = 'running';
@@ -1869,6 +1815,7 @@ function proxyToGateway(req, res, timeoutMs) {
     return;
   }
   const headers = { ...req.headers };
+  if (DATA_PLANE_AUTH) headers.authorization = DATA_PLANE_AUTH;
   for (const h of ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']) {
     delete headers[h];
   }
@@ -1896,6 +1843,12 @@ function proxyToGateway(req, res, timeoutMs) {
     if (!res.writableEnded) p.destroy();
   });
   req.pipe(p);
+}
+
+// /health is the gateway's own health surface. Templates that front a gateway
+// with a different health document (opencode2api) override this.
+async function handleHealth(req, res) {
+  proxyToGateway(req, res, 5000);
 }
 
 function statusPage(req, res) {
@@ -1949,7 +1902,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (u.pathname === '/health') {
-    proxyToGateway(req, res, 5000);
+    handleHealth(req, res);
     return;
   }
   if (u.pathname === '/v1' || u.pathname.startsWith('/v1/')) {
@@ -2752,6 +2705,261 @@ status = async function () {
     intervalSec: VPNGATE_REFRESH_SEC,
     lastRefresh: vpngateLastRefresh ? new Date(vpngateLastRefresh).toISOString() : '',
   };
+  return s;
+};
+
+// ---- opencode2api gateway ----------------------------------------------
+// The data plane is opencode2api v1.5.2 instead of zen-direct. It stays
+// anonymous (no Zen/Go keys) and sends free traffic through the existing
+// VPNGate sing-box mixed inbound; WARP is disabled. The VPNGate selector,
+// rotateEgress and verifyEgress above are unchanged and still own the egress.
+
+const OPENCODE2API_VERSION = '1.5.2';
+const OPENCODE2API_TAR_URL = env.OPENCODE2API_TAR_URL
+  || `https://github.com/jasonxu114514/opencode2api/releases/download/v${OPENCODE2API_VERSION}/opencode2api_v${OPENCODE2API_VERSION}_linux_amd64.tar.gz`;
+const OPENCODE2API_TAR_SHA = 'f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5b96c1744';
+const OPENCODE2API_RAW_URL = String(env.OPENCODE2API_RAW_URL || '');
+const OPENCODE2API_SHA256 = String(env.OPENCODE2API_SHA256 || '148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e').toLowerCase();
+const OPENCODE2API_SIZE = 13918392;
+const OPENCODE2API_PATH = path.join(ASSET_DIR, 'opencode2api');
+const OPENCODE2API_CONFIG = path.join(LOG_DIR, 'opencode2api.json');
+const OPENCODE2API_LOCAL_KEY = crypto.randomBytes(24).toString('base64url');
+// zen-direct (and the VPNGate selector that verifies each exit) uses the v1
+// /zen origin with the public anonymous credential. Point the keyless lane at
+// the same origin so opencode2api rides the lane the selector actually proved
+// works through each VPNGate node; /inference is the default but is often
+// IP-blocked on shared VPN exits. Override with OPENCODE2API_ANON_UPSTREAM.
+const OPENCODE2API_ANON_UPSTREAM = String(env.OPENCODE2API_ANON_UPSTREAM || 'https://opencode.ai/zen');
+DATA_PLANE_AUTH = `Bearer ${OPENCODE2API_LOCAL_KEY}`;
+
+async function ensureOpencode2api() {
+  fs.mkdirSync(ASSET_DIR, { recursive: true });
+  const verified = async (p) => {
+    try {
+      const st = fs.statSync(p);
+      if (st.size !== OPENCODE2API_SIZE) return false;
+      return (await sha256File(p)) === OPENCODE2API_SHA256;
+    } catch {
+      return false;
+    }
+  };
+  if (await verified(OPENCODE2API_PATH)) {
+    try { fs.chmodSync(OPENCODE2API_PATH, 0o755); } catch {}
+    return OPENCODE2API_PATH;
+  }
+  const dlLog = path.join(LOG_DIR, 'opencode2api-download.log');
+  if (OPENCODE2API_RAW_URL) {
+    log(`downloading opencode2api ${OPENCODE2API_VERSION} raw (${OPENCODE2API_RAW_URL})`);
+    await downloadToFile(OPENCODE2API_RAW_URL, OPENCODE2API_PATH, OPENCODE2API_SHA256, true);
+  } else {
+    const tarPath = path.join(ASSET_DIR, `opencode2api_v${OPENCODE2API_VERSION}.tar.gz`);
+    log(`downloading opencode2api ${OPENCODE2API_VERSION} tarball`);
+    await downloadToFile(OPENCODE2API_TAR_URL, tarPath, null, false);
+    const got = await sha256File(tarPath);
+    if (got !== OPENCODE2API_TAR_SHA) {
+      throw new Error(`opencode2api tarball sha256 mismatch: got ${got} want ${OPENCODE2API_TAR_SHA}`);
+    }
+    const extract = path.join(ASSET_DIR, 'opencode2api-extract');
+    await fsp.rm(extract, { recursive: true, force: true });
+    await fsp.mkdir(extract, { recursive: true });
+    const code = await runCommand('tar', ['-xzf', tarPath, '-C', extract], {
+      logFile: dlLog,
+      timeoutMs: 120000,
+    });
+    if (code !== 0) throw new Error(`opencode2api tarball extract failed (exit ${code})`);
+    const rel = path.join(extract, `opencode2api_v${OPENCODE2API_VERSION}_linux_amd64`, 'opencode2api');
+    if (!fs.existsSync(rel)) throw new Error('opencode2api binary missing from tarball');
+    await fsp.copyFile(rel, OPENCODE2API_PATH);
+    try { fs.chmodSync(OPENCODE2API_PATH, 0o755); } catch {}
+  }
+  if (!(await verified(OPENCODE2API_PATH))) {
+    throw new Error('opencode2api binary failed sha256/size verification');
+  }
+  log(`opencode2api ${OPENCODE2API_VERSION} ready ${OPENCODE2API_SIZE}B sha=${OPENCODE2API_SHA256.slice(0, 12)}`);
+  return OPENCODE2API_PATH;
+}
+
+function writeOpencode2apiConfig(useProxy) {
+  const webPort = distinctPort(Number(env.OPENCODE2API_WEB_PORT || 0) || (ZEN_PORT + 1), [PORT, ZEN_PORT, EGRESS_PORT]);
+  const cfg = {
+    listen: `127.0.0.1:${ZEN_PORT}`,
+    server_keys: [OPENCODE2API_LOCAL_KEY],
+    zen_keys: [],
+    go_keys: [],
+    anonymous: true,
+    keys_direct: false,
+    warp: { enabled: false, proxy_fallback: false, pool_size: 2, stack: 'ipv6', source_ipv6: '' },
+    proxies: useProxy ? [`http://127.0.0.1:${EGRESS_PORT}`] : ['direct'],
+    proxyfile: '',
+    upstream: {
+      zen: 'https://opencode.ai/zen',
+      go: 'https://opencode.ai/zen/go',
+      anonymous: OPENCODE2API_ANON_UPSTREAM,
+      prompt_environment: {},
+    },
+    retry: {
+      max_attempts: 3,
+      timeout_seconds: 300,
+      stream_resume_enabled: false,
+      stream_resume_max_attempts: 1,
+      stream_resume_timeout: 60,
+    },
+    models: {
+      refresh_seconds: 300,
+      protocols: {},
+      aliases: {},
+      strip_free_suffix: false,
+      free_only: true,
+      active_probes: false,
+    },
+    performance: {
+      max_idle_conns: 2048,
+      max_idle_conns_per_host: 256,
+      max_conns_per_host: 0,
+      idle_conn_timeout_seconds: 120,
+      connect_timeout_seconds: 5,
+      failure_cooldown_seconds: 15,
+      attempt_timeout_seconds: 0,
+      first_event_timeout_seconds: 0,
+      max_anonymous_exits: 8,
+      free_tier_block_seconds: 60,
+    },
+    logging: {
+      level: 'info',
+      ring_size: 2000,
+      file_path: path.join(LOG_DIR, 'opencode2api.log'),
+      dump_request_bodies: false,
+    },
+    webui: {
+      enabled: false,
+      listen: `127.0.0.1:${webPort}`,
+      username: 'admin',
+      password: '',
+      session_ttl_minutes: 60,
+    },
+    prefer: 'zen',
+    reasoning: { effort: 'high', effort_by_model: {} },
+    rotation: {
+      sota: { alias: 'sota', order: ['deepseek-v4.1-flash', 'glm-5.3', 'grok-4.6', 'kimi-k3', 'qwen3.8-max'] },
+      sweet: { alias: 'sweet', order: [] },
+      first_output_seconds: 30,
+    },
+  };
+  fs.writeFileSync(OPENCODE2API_CONFIG, JSON.stringify(cfg, null, 2));
+  return cfg;
+}
+
+// The bootstrap still fetches zen-direct (the VPNGate selector uses it as its
+// per-candidate probe gateway) and sing-box; add the opencode2api binary.
+const _o2aPrepareAssets = prepareAssets;
+prepareAssets = async function (refresh = false) {
+  const r = await _o2aPrepareAssets(refresh);
+  await ensureOpencode2api();
+  return r;
+};
+
+function startGateway(useProxy) {
+  writeOpencode2apiConfig(!!useProxy);
+  try { fs.chmodSync(OPENCODE2API_PATH, 0o755); } catch {}
+  const gatewayRunId = crypto.randomUUID();
+  state.gatewayRunId = gatewayRunId;
+  const gatewayEnv = { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
+  for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']) {
+    delete gatewayEnv[k];
+  }
+  state.gateway = new Child('opencode2api', OPENCODE2API_PATH, ['-config', OPENCODE2API_CONFIG], {
+    logFile: path.join(LOG_DIR, 'opencode2api.stdio.log'),
+    cwd: LOG_DIR,
+    env: gatewayEnv,
+  });
+  state.gateway.start();
+  state.startedAtGateway = Date.now();
+  log(`opencode2api gateway start listen=127.0.0.1:${ZEN_PORT} proxy=${useProxy ? `http://127.0.0.1:${EGRESS_PORT}` : 'direct'} warp=off`);
+}
+
+// opencode2api has /healthz, not /health; normalize it into the shape the core
+// bootstrap expects (run_id/egress_ip/stats) and record its version.
+async function waitGatewayHealth(timeoutMs = 300000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+      last = r;
+      if (r.status === 200 && r.json) {
+        state.gatewayVersion = String(r.json.version || state.gatewayVersion || '');
+        return {
+          run_id: state.gatewayRunId || state.runId || '',
+          egress_ip: state.egress.ip || '',
+          version: state.gatewayVersion,
+          ready: r.json.ready !== false,
+          raw: r.json,
+          stats: { up429: 0 },
+        };
+      }
+    } catch {}
+    await sleep(1000);
+  }
+  if (last) log(`opencode2api /healthz not ready: http=${last.status} body=${String(last.body || '').slice(0, 160)}`);
+  return null;
+}
+
+// /health is synthesized: VPNGate owns the exit, so egress_ip comes from
+// verifyEgress(), and opencode2api supplies the gateway version and readiness.
+async function handleHealth(req, res) {
+  let gateway = null;
+  try {
+    const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+    if (r.status === 200 && r.json) gateway = r.json;
+  } catch {}
+  if (gateway && gateway.version) state.gatewayVersion = String(gateway.version);
+  const running = state.phase === 'running';
+  const keys = (gateway && gateway.keys) || {};
+  json(res, running ? 200 : 503, {
+    ok: running,
+    status: state.phase,
+    ready: running && !!(gateway && gateway.ready !== false),
+    run_id: state.runId || state.gatewayRunId || '',
+    egress_ip: state.egress.ip || null,
+    egress_ip6: state.egress.ip6 || null,
+    gateway: {
+      name: 'opencode2api',
+      version: state.gatewayVersion || '',
+      ready: !!(gateway && gateway.ready),
+      warp: false,
+      anonymous: !!keys.anonymous,
+      zen_keys: Number(keys.zen || 0),
+      go_keys: Number(keys.go || 0),
+      models: (gateway && gateway.models) || null,
+    },
+    probe: state.lastProbe || null,
+    templateType: TEMPLATE,
+    version: VERSION,
+    uptime_sec: Math.round((Date.now() - state.startedAt) / 1000),
+    stats: { up429: Number(state.up429 || 0) },
+  });
+}
+
+const _o2aStatus = status;
+status = async function () {
+  const s = await _o2aStatus();
+  let gateway = null;
+  try {
+    const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+    if (r.status === 200 && r.json) gateway = r.json;
+  } catch {}
+  s.opencode2api = gateway
+    ? {
+      version: gateway.version || '',
+      ready: !!gateway.ready,
+      anonymous: !!(gateway.keys && gateway.keys.anonymous),
+      warp: gateway.warp || null,
+      models: gateway.models || null,
+      proxies: gateway.proxies || null,
+    }
+    : null;
+  s.egress_ip = state.egress.ip || null;
+  s.egress_ip6 = state.egress.ip6 || null;
   return s;
 };
 

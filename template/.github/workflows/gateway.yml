@@ -20,6 +20,7 @@ concurrency:
 
 env:
   PORT: "8081"
+  ZEN_PORT: "8080"
   PROBE_INTERVAL_SEC: "300"
 
 jobs:
@@ -52,18 +53,12 @@ jobs:
               fi
             done
 
-      - name: Verify binary
-        run: |
-          set -euo pipefail
-          chmod +x bin/zen-direct
-          ls -l bin/zen-direct
-          sha256sum bin/zen-direct
-          rc=0
-          ZEN_PROBE_BODY=/nonexistent/zen-probe bin/zen-direct >/dev/null 2>&1 || rc=$?
-          if [ "$rc" != "2" ]; then
-            echo "::error::bin/zen-direct 跑不起来（rc=$rc）"
-            exit 1
-          fi
+      - name: Cache opencode2api
+        id: cache-o2a
+        uses: actions/cache@v4
+        with:
+          path: bin/opencode2api
+          key: opencode2api-linux-amd64-v1.5.2-148eaa44
 
       - name: Configure DNS
         run: |
@@ -76,6 +71,27 @@ jobs:
           done
           getent hosts github.com >/dev/null 2>&1 || echo "::warning::公共 DNS 都没通，下载可能失败"
 
+      - name: Install opencode2api
+        if: steps.cache-o2a.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          ver=1.5.2
+          tgz=bin/opencode2api.tar.gz
+          curl -fsSL --retry 5 --retry-delay 3 -o "$tgz" \
+            "https://github.com/jasonxu114514/opencode2api/releases/download/v${ver}/opencode2api_v${ver}_linux_amd64.tar.gz"
+          echo "f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5b96c1744  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C bin
+          install -m 0755 "bin/opencode2api_v${ver}_linux_amd64/opencode2api" bin/opencode2api
+          rm -rf "bin/opencode2api_v${ver}_linux_amd64" "$tgz"
+
+      - name: Verify opencode2api
+        run: |
+          set -euo pipefail
+          echo "148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e  bin/opencode2api" | sha256sum -c -
+          ls -l bin/opencode2api
+          file bin/opencode2api || true
+
       - name: Cache tools
         id: cache-cf
         uses: actions/cache@v4
@@ -87,11 +103,17 @@ jobs:
         if: steps.cache-cf.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          mkdir -p bin
           curl -fsSL --retry 3 --retry-delay 2 \
             -o bin/cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x bin/cloudflared
           bin/cloudflared --version
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
       - name: Run agent
         env:

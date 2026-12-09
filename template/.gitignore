@@ -1,3 +1,5 @@
 run/
 bin/cloudflared
+bin/opencode2api
+bin/opencode2api*
 *.log

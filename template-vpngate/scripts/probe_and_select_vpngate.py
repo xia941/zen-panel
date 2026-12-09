@@ -1,6 +1,6 @@
 """VPNGate 真实对话探活选优器：
 阶段一：50 并发快速全量 TCP 握手探死活，过滤死节点，优先排序独立住宅/商业节点；
-阶段二：20 并发挂载 sing-box 独立端口，通过 zen-direct 真实发包进行多轮对话探测 200（与 run-gateway.sh 探测完全同构）；
+阶段二：20 并发挂载 sing-box 独立端口，通过 opencode2api 真实发包进行多轮对话探测 200（与 run-gateway.sh 探测完全同构）；
 阶段三：首批拿到 2~3 个返回 200 的纯净节点立即极速早停，组建最终 sing-box 代理池（127.0.0.1:18080）。
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import vpngate_to_singbox as v2s
@@ -43,10 +44,63 @@ def wait_port(port: int, proc: subprocess.Popen, deadline: float) -> bool:
     return False
 
 
+def wait_health(port: int, proc: subprocess.Popen, deadline: float) -> bool:
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def probe_config(sb_port: int, gw_port: int, key: str, log_path: str) -> dict:
+    return {
+        "listen": f"127.0.0.1:{gw_port}",
+        "server_keys": [key],
+        "zen_keys": [],
+        "go_keys": [],
+        "anonymous": True,
+        "keys_direct": False,
+        "warp": {"enabled": False, "proxy_fallback": False, "pool_size": 2,
+                 "stack": "ipv6", "source_ipv6": ""},
+        "proxies": [f"http://127.0.0.1:{sb_port}"],
+        "proxyfile": "",
+        "upstream": {
+            "zen": "https://opencode.ai/zen",
+            "go": "https://opencode.ai/zen/go",
+            "anonymous": "https://opencode.ai/zen",
+            "prompt_environment": {},
+        },
+        "retry": {"max_attempts": 2, "timeout_seconds": 60,
+                  "stream_resume_enabled": False, "stream_resume_max_attempts": 1,
+                  "stream_resume_timeout": 60},
+        "models": {"refresh_seconds": 300, "protocols": {}, "aliases": {},
+                   "strip_free_suffix": False, "free_only": True, "active_probes": False},
+        "performance": {
+            "max_idle_conns": 64, "max_idle_conns_per_host": 16, "max_conns_per_host": 0,
+            "idle_conn_timeout_seconds": 30, "connect_timeout_seconds": 5,
+            "failure_cooldown_seconds": 5, "attempt_timeout_seconds": 0,
+            "first_event_timeout_seconds": 0, "max_anonymous_exits": 2,
+            "free_tier_block_seconds": 60,
+        },
+        "logging": {"level": "warn", "ring_size": 200, "file_path": log_path,
+                    "dump_request_bodies": False},
+        "webui": {"enabled": False, "listen": f"127.0.0.1:{gw_port + 1000}", "username": "admin",
+                  "password": "disabled-local-webui-not-used", "session_ttl_minutes": 60},
+        "prefer": "zen",
+        "reasoning": {"effort": "high", "effort_by_model": {}},
+    }
+
+
 def test_candidate_node(
     idx: int,
     cand: tuple[int, str, str, dict],
-    zen_bin: str,
+    o2a_bin: str,
     singbox_bin: str = "sing-box",
 ) -> dict | None:
     speed, country, country_short, ep = cand
@@ -67,6 +121,10 @@ def test_candidate_node(
 
     cfg_file = f"/tmp/sb_cand_{idx}.json"
     log_file = f"/tmp/sb_cand_{idx}.log"
+    o2a_cfg = f"/tmp/o2a_cand_{idx}.json"
+    o2a_log = f"/tmp/o2a_cand_{idx}.log"
+    o2a_stdio = f"/tmp/o2a_cand_{idx}.stdio.log"
+    key = f"sk-vpngate-probe-{idx:04d}-local"
     Path(cfg_file).write_text(json.dumps(cfg_data), encoding="utf-8")
     log_h = open(log_file, "wb")
     sb_proc = subprocess.Popen([singbox_bin, "run", "-c", cfg_file],
@@ -100,38 +158,30 @@ def test_candidate_node(
         if not tunnel_ok:
             return None
 
-        # 2. 隧道通后，启动配套临时网关（与原模板完全一致的网关环境与会话池）
-        gw_env = dict(
-            os.environ,
-            PORT=str(gw_port),
-            HTTPS_PROXY=f"http://127.0.0.1:{sb_port}",
-            HTTP_PROXY=f"http://127.0.0.1:{sb_port}",
-            NO_PROXY="127.0.0.1,localhost",
-            ZEN_TLS="bun",
-            DIRECT_SIDECAR="off",
-            DIRECT_CONCURRENCY="4",
+        # 2. 隧道通后，启动配套 opencode2api（配置与生产同构，仅出口指向候选节点）
+        Path(o2a_cfg).write_text(
+            json.dumps(probe_config(sb_port, gw_port, key, o2a_log), indent=2) + "\n",
+            encoding="utf-8",
         )
-        for k in ["ALL_PROXY", "all_proxy"]:
-            gw_env.pop(k, None)
+        gw_log = open(o2a_stdio, "wb")
+        gw_proc = subprocess.Popen([o2a_bin, "-config", o2a_cfg],
+                                   stdout=subprocess.DEVNULL, stderr=gw_log)
 
-        gw_log = open(f"/tmp/gw_cand_{idx}.log", "wb")
-        gw_proc = subprocess.Popen([zen_bin], env=gw_env, stdout=subprocess.DEVNULL, stderr=gw_log)
-
-        if not wait_port(gw_port, gw_proc, time.time() + 5):
+        if not wait_health(gw_port, gw_proc, time.time() + 25):
             return None
 
         # 3. 发送与 run-gateway.sh 完全一致的真实 chat completions 探活请求
         res = subprocess.run(
             [
-                "curl", "-sS", "-i", "-m", "15",
+                "curl", "-sS", "-i", "-m", "20",
                 "--noproxy", "127.0.0.1,localhost",
                 "-H", "Content-Type: application/json",
-                "-H", "Authorization: Bearer public",
+                "-H", f"Authorization: Bearer {key}",
                 "-H", "User-Agent: zen-probe",
                 "--data-binary", PROBE_PAYLOAD,
                 f"http://127.0.0.1:{gw_port}/v1/chat/completions",
             ],
-            capture_output=True, text=True, timeout=18,
+            capture_output=True, text=True, timeout=24,
         )
         raw_resp = (res.stdout or "")
         elapsed_ms = int((time.time() - start_t) * 1000)
@@ -151,7 +201,7 @@ def test_candidate_node(
             first_line = raw_resp.strip().split("\n")[0] if raw_resp.strip() else f"rc={res.returncode}"
             print(f"[REJECTED] 节点 #{idx:02d} {host}:{srv_port} 真实发包未过 200: {first_line[:90]}", flush=True)
             return None
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return None
     finally:
         if gw_proc is not None:
@@ -168,7 +218,7 @@ def test_candidate_node(
         except subprocess.TimeoutExpired:
             sb_proc.kill()
         log_h.close()
-        for f in [cfg_file, log_file, f"/tmp/gw_cand_{idx}.log"]:
+        for f in [cfg_file, log_file, o2a_cfg, o2a_log, o2a_stdio]:
             try:
                 os.remove(f)
             except OSError:
@@ -179,7 +229,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="VPNGate 真实对话探活选优器")
     parser.add_argument("--csv", required=True, help="VPNGate snapshot CSV file")
     parser.add_argument("--output", default="/tmp/sb.json", help="Output sing-box config path")
-    parser.add_argument("--zen-bin", default="bin/zen-direct", help="Path to zen-direct binary")
+    parser.add_argument("--o2a-bin", default="bin/opencode2api", help="Path to opencode2api binary")
     parser.add_argument("--singbox-bin", default="sing-box", help="Path to sing-box binary")
     parser.add_argument("--concurrency", type=int, default=20, help="Concurrency for real probes (default 20)")
     parser.add_argument("--max-candidates", type=int, default=35, help="Max candidates for phase 2 (default 35)")
@@ -231,10 +281,10 @@ def main() -> int:
         return 1
 
     # =========================================================================
-    # 阶段二：20 并发通过 sing-box 连接 zen-direct 真实发包探测 200（极速早停）
+    # 阶段二：20 并发通过 sing-box 连接 opencode2api 真实发包探测 200（极速早停）
     # =========================================================================
     test_pool = alive_candidates[: args.max_candidates]
-    print(f"\n[阶段二] 启动 {args.concurrency} 并发连接 zen-direct 真实对话探测 200（早停阈值={args.keep_nodes} 个）...", flush=True)
+    print(f"\n[阶段二] 启动 {args.concurrency} 并发连接 opencode2api 真实对话探测 200（早停阈值={args.keep_nodes} 个）...", flush=True)
     verified_nodes: list[dict] = []
     t1 = time.time()
 
@@ -244,9 +294,8 @@ def main() -> int:
                 test_candidate_node,
                 i,
                 (cand[1], cand[2], cand[3], cand[4]),
-                args.zen_bin,
-                args.singbox_bin,
-            ): cand
+                args.o2a_bin,
+                args.singbox_bin,            ): cand
             for i, cand in enumerate(test_pool)
         }
         for fut in cf.as_completed(futures):

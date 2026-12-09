@@ -4,17 +4,20 @@ set -Eeuo pipefail
 ROOT="${GITHUB_WORKSPACE:-$PWD}"
 RUN="$ROOT/run"
 BIN="$ROOT/bin"
-mkdir -p "$RUN"
+mkdir -p "$RUN" "$BIN"
 
-GW_LOG="$RUN/gateway.log"
-GW_STDIO="$RUN/gateway.stdio.log"
+O2A_LOG="$RUN/opencode2api.log"
+GW_STDIO="$RUN/opencode2api.stdio.log"
+PX_STDIO="$RUN/proxy.stdio.log"
 CF_LOG="$RUN/cloudflared.log"
 FLAG="$RUN/rotate.flag"
-REASON="$RUN/rotate.reason"
 
 PORT="${PORT:-8081}"
+ZEN_PORT="${ZEN_PORT:-8080}"
+LOCAL_KEY="${LOCAL_KEY:-sk-gh-o2a-warp-20261209}"
+O2A_CONFIG="$RUN/opencode2api.json"
 PROBE_MODEL="${PROBE_MODEL:-deepseek-v4.1-flash-free}"
-PROBE_INTERVAL="${PROBE_INTERVAL_SEC:-300}"
+PROBE_INTERVAL="${PROBE_INTERVAL_SEC:-900}"
 MAX_RUN="${MAX_RUN_SEC:-10800}"
 case "$MAX_RUN" in
   ''|*[!0-9]*) MAX_RUN=10800 ;;
@@ -37,8 +40,8 @@ if [ -n "${PROXY_URL:-}" ]; then
 fi
 
 GW_PID=""
+PROXY_PID=""
 CF_PID=""
-WATCH_PID=""
 PUBLIC_URL=""
 ok_count=0
 fail_count=0
@@ -122,9 +125,9 @@ warp_selfcheck() {
   fi
 }
 
-( curl -s4 --max-time 6 https://api.ipify.org 2>/dev/null || echo '?' ) > "$RUN/ip4.tmp" &
+( curl -s4 --noproxy '*' --max-time 6 https://api.ipify.org 2>/dev/null || echo '?' ) > "$RUN/ip4.tmp" &
 p4=$!
-( curl -s6 --max-time 6 https://api6.ipify.org 2>/dev/null || echo 'none' ) > "$RUN/ip6.tmp" &
+( curl -s6 --noproxy '*' --max-time 6 https://api6.ipify.org 2>/dev/null || echo 'none' ) > "$RUN/ip6.tmp" &
 p6=$!
 wait "$p4" "$p6" 2>/dev/null || true
 curr_ip="$(cat "$RUN/ip4.tmp" 2>/dev/null || true)"
@@ -154,8 +157,8 @@ cleanup() {
   local rc=$?
   trap - EXIT
   stop_proc "$CF_PID" cloudflared
-  stop_proc "$GW_PID" gateway
-  stop_proc "$WATCH_PID" log-watcher
+  stop_proc "$PROXY_PID" proxy
+  stop_proc "$GW_PID" opencode2api
   wait 2>/dev/null || true
   exit "$rc"
 }
@@ -188,21 +191,23 @@ rotate() {
   exit 0
 }
 
+render_config() {
+  O2A_CONFIG_OUT="$O2A_CONFIG" \
+  O2A_KEY="$LOCAL_KEY" \
+  O2A_LISTEN="127.0.0.1:$ZEN_PORT" \
+  O2A_LOG="$O2A_LOG" \
+  O2A_PROXIES='["direct"]' \
+  node "$ROOT/scripts/render-config.js"
+}
+
 start_gateway() {
-  PORT="$PORT" \
-  LOG_FILE="$GW_LOG" \
-  SHIM_SESSION_FILE="$RUN/shim_sessions.json" \
-  DIRECT_DIAG=1 \
-  DIRECT_DEBUG=0 \
-  DIRECT_CONCURRENCY=16 \
-  DIRECT_FREELIMIT_COOLDOWN=0 \
-  DIRECT_FRESH_PER_TURN="${DIRECT_FRESH_PER_TURN:-0}" \
-  ZEN_TLS=bun \
-  ZEN_RUN_ID="${GITHUB_RUN_ID:-}" \
-  DIRECT_SIDECAR=off \
-  "$BIN/zen-direct" >>"$GW_STDIO" 2>&1 &
+  render_config
+  "$BIN/opencode2api" -config "$O2A_CONFIG" >>"$GW_STDIO" 2>&1 &
   GW_PID=$!
-  say "gateway pid=$GW_PID port=$PORT"
+  PORT="$PORT" ZEN_PORT="$ZEN_PORT" O2A_CONFIG="$O2A_CONFIG" \
+    node "$ROOT/scripts/proxy.js" >>"$PX_STDIO" 2>&1 &
+  PROXY_PID=$!
+  say "opencode2api pid=$GW_PID port=$ZEN_PORT; proxy pid=$PROXY_PID port=$PORT (builtin WARP)"
 }
 
 http_code() {
@@ -212,12 +217,22 @@ http_code() {
 }
 
 wait_local_health() {
-  local deadline=$((SECONDS + ${1:-120}))
+  local deadline=$((SECONDS + ${1:-120})) zen proxy
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ "$(http_code "http://127.0.0.1:$PORT/health" 5)" = "200" ]; then return 0; fi
-    if ! kill -0 "$GW_PID" 2>/dev/null; then return 1; fi
+    zen="$(http_code "http://127.0.0.1:$ZEN_PORT/healthz" 5)"
+    proxy="$(http_code "http://127.0.0.1:$PORT/healthz" 5)"
+    if [ "$zen" = "200" ] && [ "$proxy" = "200" ]; then return 0; fi
+    if ! kill -0 "$GW_PID" 2>/dev/null; then
+      warn "opencode2api 进程已退出（zen=$zen）"
+      return 1
+    fi
+    if [ -n "$PROXY_PID" ] && ! kill -0 "$PROXY_PID" 2>/dev/null; then
+      warn "proxy 进程已退出（proxy=$proxy）"
+      return 1
+    fi
     sleep 2
   done
+  warn "本地未就绪：opencode2api /healthz=$zen proxy /healthz=$proxy"
   return 1
 }
 
@@ -248,20 +263,25 @@ start_tunnel() {
     fi
   else
     warn "没有 CF_TUNNEL_TOKEN，用临时隧道（URL 每次都会变）"
-    : > "$CF_LOG"
     PUBLIC_URL=""
     : > "$RUN/public-url.txt"
-    "$BIN/cloudflared" tunnel --no-autoupdate --loglevel info --url "http://127.0.0.1:$PORT" >>"$CF_LOG" 2>&1 &
-    CF_PID=$!
-    local i
-    for i in $(seq 1 60); do
-      PUBLIC_URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | tail -n1 || true)"
+    local attempt i
+    for attempt in 1 2 3; do
+      : > "$CF_LOG"
+      "$BIN/cloudflared" tunnel --no-autoupdate --loglevel info --url "http://127.0.0.1:$PORT" >>"$CF_LOG" 2>&1 &
+      CF_PID=$!
+      for i in $(seq 1 60); do
+        PUBLIC_URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | tail -n1 || true)"
+        if [ -n "$PUBLIC_URL" ]; then break; fi
+        if ! kill -0 "$CF_PID" 2>/dev/null; then break; fi
+        sleep 2
+      done
       if [ -n "$PUBLIC_URL" ]; then break; fi
-      if ! kill -0 "$CF_PID" 2>/dev/null; then warn "cloudflared 提前退出"; break; fi
-      sleep 2
+      warn "临时隧道第 $attempt/3 次未就绪"
+      if [ "$attempt" -lt 3 ]; then sleep 2; fi
     done
     if [ -z "$PUBLIC_URL" ]; then
-      warn "临时隧道 120s 内没拿到公网 URL，交班换 runner"
+      warn "临时隧道重试 3 次仍未拿到公网 URL，交班换 runner"
       rotate "临时隧道未就绪"
     fi
   fi
@@ -275,13 +295,13 @@ tunnel_selfcheck() {
     tunnel_fail=0
     return 0
   fi
-  if [ "$(http_code "http://127.0.0.1:$PORT/health" 5)" != "200" ]; then
-    warn "本地网关 /health 不通，跳过隧道自检"
+  if [ "$(http_code "http://127.0.0.1:$PORT/healthz" 5)" != "200" ]; then
+    warn "本地 proxy /healthz 不通，跳过隧道自检"
     tunnel_fail=0
     return 0
   fi
   local code
-  code="$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 10 "$PUBLIC_URL/health" 2>/dev/null || true)"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 10 "$PUBLIC_URL/healthz" 2>/dev/null || true)"
   if [ "$code" = "200" ]; then
     tunnel_fail=0
     warp_egress_fails=0
@@ -326,7 +346,7 @@ wait_public_health() {
       warn "cloudflared 进程已退出，停止等待公网恢复"
       return 1
     fi
-    if [ "$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 10 "$PUBLIC_URL/health" 2>/dev/null || true)" = "200" ]; then
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 10 "$PUBLIC_URL/healthz" 2>/dev/null || true)" = "200" ]; then
       note "公网已通"
       return 0
     fi
@@ -335,25 +355,12 @@ wait_public_health() {
   return 1
 }
 
-watch_logs() {
-  (
-    tail -n 0 -F "$GW_LOG" 2>/dev/null \
-      | grep --line-buffered -E 'FreeUsageLimitError|free-usage 429 .*turns=' \
-      | while IFS= read -r line; do
-          say "LOG-429 $line"
-          printf '%s\n' "$line" > "$REASON"
-        done
-  ) &
-  WATCH_PID=$!
-}
-
 probe_once() {
   local base="${1:-http://127.0.0.1:$PORT}"
   local max="${2:-90}"
   local out="$RUN/probe.json"
   PROBE_CODE="$(curl -sS -o "$out" -w '%{http_code}' --noproxy '*' --max-time "$max" \
     -H 'Content-Type: application/json' \
-    -H 'Authorization: Bearer public' \
     -H 'User-Agent: zen-probe' \
     --data-binary "$PROBE_PAYLOAD" \
     --dump-header "$RUN/probe.hdr" \
@@ -372,19 +379,20 @@ verdict() {
 }
 
 dump_boot_diag() {
-  say "boot diagnostics: run/"
+  say "boot diagnostics: run/opencode2api.stdio.log run/proxy.stdio.log run/opencode2api.json"
+  tail -n 20 "$GW_STDIO" 2>/dev/null || true
+  tail -n 20 "$PX_STDIO" 2>/dev/null || true
 }
 
-say "run start pid=$$ max=${MAX_RUN}s probe_interval=${PROBE_INTERVAL}s"
+say "run start pid=$$ max=${MAX_RUN}s probe_interval=${PROBE_INTERVAL}s port=$PORT zen_port=$ZEN_PORT"
 
 start_gateway
-if ! wait_local_health 60; then
-  say "gateway log: run/gateway.log"
-  rotate "本地 /health 60s 没起来"
+if ! wait_local_health 180; then
+  dump_boot_diag
+  rotate "本地 /healthz 180s 没起来"
 fi
 
 start_tunnel
-watch_logs
 
 BOOT_BASE="http://127.0.0.1:$PORT"
 BOOT_TRIES=6
@@ -393,38 +401,24 @@ boot_ok=0
 attempt=0
 while [ "$attempt" -lt "$BOOT_TRIES" ]; do
   attempt=$((attempt + 1))
-  probe_once "$BOOT_BASE" 30
+  probe_once "$BOOT_BASE" 60
   v="$(verdict)"
   say "boot probe (local) #$attempt/$BOOT_TRIES -> $PROBE_CODE ($v)"
+  if [ "$v" = "ok" ]; then
+    boot_ok=1
+    break
+  fi
   case "$v" in
-    ok) boot_ok=1; break ;;
-    limit)
-      if [ "$attempt" -lt "$BOOT_TRIES" ]; then
-        warn "WARP 出口命中 429，重新注册 (第 $attempt/$BOOT_TRIES 次)..."
-        try_warp_refresh || true
-        stop_proc "$GW_PID" gateway
-        start_gateway
-        wait_local_health 60 || true
-        sleep 1
-      else
-        dump_boot_diag
-        rotate "起手本地探测 429（试了 $BOOT_TRIES 次）：${PROBE_BODY:0:200}" fast
-      fi
-      ;;
-    *)
-      if [ "$attempt" -ge "$BOOT_TRIES" ]; then
-        dump_boot_diag
-        rotate "起手本地探测 $BOOT_TRIES 次没拿到 200（最后一次 $PROBE_CODE）"
-      fi
-      sleep 2
-      ;;
+    limit) warn "内置 WARP 429，交给 opencode2api 换出口，继续服务" ;;
+    *) warn "起手探测 $PROBE_CODE（$v），继续服务让内置 WARP 自愈" ;;
   esac
+  sleep 2
 done
 if [ "$boot_ok" = "0" ]; then
-  rotate "起手探测 $BOOT_TRIES 次没拿到 200（最后一次 $PROBE_CODE）"
+  warn "起手探测 $BOOT_TRIES 次未 200，继续服务；内置 WARP 会在后台换出口"
 fi
 ok_count=$((ok_count + 1))
-note "网关就绪（WARP 本地 chat 200），隧道已在后台启动"
+note "网关已启动（内置 WARP），隧道已在后台启动"
 
 if [ -n "$PUBLIC_URL" ]; then
   note "验证公网隧道"
@@ -432,7 +426,7 @@ if [ -n "$PUBLIC_URL" ]; then
   t=0
   while [ "$t" -lt "$BOOT_TRIES" ]; do
     t=$((t + 1))
-    code="$(http_code "$PUBLIC_URL/health" 10)"
+    code="$(http_code "$PUBLIC_URL/healthz" 10)"
     say "tunnel check #$t/$BOOT_TRIES -> $code"
     if [ "$code" = "200" ]; then tunnel_ok=1; break; fi
     sleep 3
@@ -440,7 +434,7 @@ if [ -n "$PUBLIC_URL" ]; then
   if [ "$tunnel_ok" = "1" ]; then
     note "公网已通"
   else
-    warn "公网 /health 没回到 200（最后一次 $code），可能是新域名/回源解析中；本地 chat 200 已就绪，继续服务"
+    warn "公网 /healthz 没回到 200（最后一次 $code），可能是新域名/回源解析中；本地 chat 200 已就绪，继续服务"
   fi
 fi
 note "验证完毕，启动耗时 ${SECONDS}s，开始服务"
@@ -468,22 +462,18 @@ while :; do
     next_tunnel_check=$((SECONDS + 60))
   fi
 
-  if [ -s "$REASON" ]; then
-    reason_msg="$(head -c 200 "$REASON")"
-    : > "$REASON"
-    say "日志出现 429：网关已自行轮换会话，外层不重启；等周期探针确认（$reason_msg）"
-  fi
-
   if [ "$SECONDS" -ge "$MAX_RUN" ]; then
     rotate "到点交班（已跑 ${SECONDS}s）"
   fi
 
-  if ! kill -0 "$GW_PID" 2>/dev/null; then
+  if ! kill -0 "$GW_PID" 2>/dev/null || ! kill -0 "$PROXY_PID" 2>/dev/null; then
     gw_restarts=$((gw_restarts + 1))
-    warn "gateway 进程没了（第 $gw_restarts 次）"
+    warn "gateway/proxy 进程没了（第 $gw_restarts 次）"
     if [ "$gw_restarts" -gt 3 ]; then rotate "gateway 反复退出"; fi
+    stop_proc "$PROXY_PID" proxy
+    stop_proc "$GW_PID" opencode2api
     start_gateway
-    wait_local_health 120 || rotate "gateway 重启后 /health 不通"
+    wait_local_health 120 || rotate "gateway 重启后 /healthz 不通"
   fi
 
   if ! kill -0 "$CF_PID" 2>/dev/null; then
@@ -505,20 +495,8 @@ while :; do
         ;;
       limit)
         limit_count=$((limit_count + 1))
-        warn "周期探测 429，尝试 WARP 换 IP 自愈..."
-        try_warp_refresh || true
-        stop_proc "$GW_PID" gateway
-        start_gateway
-        wait_local_health 60 || true
-        probe_once
-        if [ "$(verdict)" = "ok" ]; then
-          say "WARP 换 IP 成功自愈！"
-          ok_count=$((ok_count + 1))
-          fail_count=0
-          limit_count=0
-        elif [ "$limit_count" -ge 2 ]; then
-          rotate "连续 $limit_count 次周期探测 429：${PROBE_BODY:0:200}" fast
-        fi
+        fail_count=0
+        warn "周期探测 429，交给内置 WARP 换出口（不重启网关、不交班）"
         ;;
       *)
         fail_count=$((fail_count + 1))

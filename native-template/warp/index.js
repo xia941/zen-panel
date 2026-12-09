@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp
- * Version:  2026.12.08.1
+ * Version:  2026.12.09.1
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -50,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp';
-const VERSION = '2026.12.08.1';
+const VERSION = '2026.12.09.1';
 const DEFAULT_NODE_ID = 'warp-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
@@ -876,6 +876,12 @@ function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
       timeout: timeoutMs,
     });
     req.on('connect', (res, socket) => {
+      // The CONNECT socket can be reset while the caller is still wiring up the
+      // TLS request; an unhandled 'error' here kills the whole node. The request
+      // timeout still fails the check.
+      socket.on('error', () => {
+        try { socket.destroy(); } catch {}
+      });
       if (res.statusCode !== 200) {
         socket.destroy();
         reject(new Error(`CONNECT ${res.statusCode}`));
@@ -893,7 +899,15 @@ function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
   return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
     .then((socket) => new Promise((resolve, reject) => {
       const u = new URL(targetUrl);
-      const req = https.request({
+      let req;
+      // Keep the tunnel socket's error path attached for its whole life: a RST
+      // after the response ended must not become an unhandled 'error'.
+      socket.on('error', (e) => {
+        if (req) {
+          try { req.destroy(e); } catch {}
+        }
+      });
+      req = https.request({
         host: u.hostname,
         port: 443,
         method: 'GET',
